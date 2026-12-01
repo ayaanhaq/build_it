@@ -617,6 +617,106 @@ class SceneCompletenessTests(unittest.TestCase):
         errors = run_validator(scene)
         self.assertEqual(errors, [])
 
+    def test_step_2_empty_parts_rejected_as_incomplete(self):
+        # 2-step scene where step 2 has parts: []
+        scene_2step = {
+            "schemaVersion": 1,
+            "steps": [
+                {
+                    "stepNumber": 1,
+                    "title": "Gather Stool Parts",
+                    "description": "Stool with a seat and four legs.",
+                    "parts": [
+                        {
+                            "id": "seat",
+                            "name": "Seat",
+                            "primitive": "box",
+                            "dimensions": {"width": 300, "height": 30, "depth": 300},
+                            "position": {"x": 0, "y": 450, "z": 0},
+                            "rotation": {"x": 0, "y": 0, "z": 0},
+                            "color": "brown",
+                            "material": "oak",
+                            "step": 1,
+                            "qty": 1,
+                        },
+                        {
+                            "id": "leg_1",
+                            "name": "Leg 1",
+                            "primitive": "cylinder",
+                            "dimensions": {"radius": 15, "height": 435},
+                            "position": {"x": -110, "y": 217.5, "z": -110},
+                            "rotation": {"x": 0, "y": 0, "z": 0},
+                            "color": "brown",
+                            "material": "oak",
+                            "step": 1,
+                            "qty": 1,
+                        },
+                    ],
+                },
+                {
+                    "stepNumber": 2,
+                    "title": "Assemble Stool",
+                    "description": "Attach seat to legs.",
+                    "parts": [],
+                },
+            ],
+        }
+        errors = run_validator(scene_2step)
+        self.assertTrue(
+            any("step 2" in e.lower() and "empty parts" in e.lower() for e in errors),
+            f"Expected step 2 empty parts error, got: {errors}",
+        )
+
+    def test_progressive_steps_each_adding_parts_passes(self):
+        scene = {
+            "schemaVersion": 1,
+            "steps": [
+                {
+                    "stepNumber": 1,
+                    "title": "Position Legs",
+                    "description": "Place the four legs.",
+                    "parts": [
+                        {
+                            "id": f"leg_{i}",
+                            "name": f"Leg {i}",
+                            "primitive": "cylinder",
+                            "dimensions": {"radius": 15, "height": 435},
+                            "position": {"x": x, "y": 217.5, "z": z},
+                            "rotation": {"x": 0, "y": 0, "z": 0},
+                            "color": "brown",
+                            "material": "oak",
+                            "step": 1,
+                            "qty": 1,
+                        }
+                        for i, (x, z) in enumerate(
+                            [(-110, -110), (110, -110), (-110, 110), (110, 110)], start=1
+                        )
+                    ],
+                },
+                {
+                    "stepNumber": 2,
+                    "title": "Attach Seat",
+                    "description": "Mount the seat onto the legs.",
+                    "parts": [
+                        {
+                            "id": "seat",
+                            "name": "Seat",
+                            "primitive": "box",
+                            "dimensions": {"width": 300, "height": 30, "depth": 300},
+                            "position": {"x": 0, "y": 450, "z": 0},
+                            "rotation": {"x": 0, "y": 0, "z": 0},
+                            "color": "brown",
+                            "material": "oak",
+                            "step": 2,
+                            "qty": 1,
+                        }
+                    ],
+                },
+            ],
+        }
+        errors = run_validator(scene)
+        self.assertEqual(errors, [])
+
 
 class ExtrudeValidatorTests(unittest.TestCase):
     def _make_extrude_step(self, profile, height, part_id="extrude_1"):

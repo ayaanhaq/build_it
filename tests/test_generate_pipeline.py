@@ -33,6 +33,7 @@ class GeneratePipelineTests(unittest.TestCase):
         self.assertTrue(bp["containsSchema"], "buildPrompt missing schema content")
         self.assertTrue(bp["containsPrimitives"], "buildPrompt missing supported primitive list")
         self.assertTrue(bp["containsExtrudeExample"], "buildPrompt missing extrude L-bracket example")
+        self.assertTrue(bp["containsProgressiveRule"], "buildPrompt missing progressive assembly instructions")
         self.assertTrue(bp["containsBounds"], "buildPrompt missing dimension bounds table")
         self.assertTrue(bp["containsPalettes"], "buildPrompt missing allowed palette names")
         self.assertTrue(bp["valid"])
@@ -285,6 +286,22 @@ class GeneratePipelineTests(unittest.TestCase):
         self.assertTrue(res["e2eSuccess"])
         self.assertEqual(res["e2eBracketHeight"], 3)
         self.assertEqual(res["e2eBracketPointCount"], 6)
+        self.assertTrue(res["valid"])
+
+    def test_empty_assembly_step_and_phi_clamping(self):
+        res = self.data["emptyAssemblyStepTriggerAndPhiClamp"]
+        self.assertGreater(res["emptyStep2ErrorCount"], 0)
+        self.assertEqual(res["filledSceneErrorCount"], 0)
+        self.assertTrue(res["contSuccess"])
+        self.assertEqual(res["contStepCount"], 2)
+        self.assertEqual(res["contStep2PartsCount"], 1)
+        self.assertEqual(res["contRetriesCount"], 1)
+        self.assertEqual(res["clampedPhi30"], 1.3)
+        self.assertEqual(res["preservedTheta125"], 1.25)
+        self.assertEqual(res["unchangedPhi09"], 0.9)
+        self.assertEqual(res["preservedTheta042"], 0.42)
+        self.assertTrue(res["deskPhisMatch"])
+        self.assertEqual(res["deskCompletenessErrorCount"], 0)
         self.assertTrue(res["valid"])
 
 

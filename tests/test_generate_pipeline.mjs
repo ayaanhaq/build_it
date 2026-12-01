@@ -52,6 +52,7 @@ const testResults = {
   retryMissingShapeRejectedBeforeValidator: {},
   completenessCheckSuite: {},
   extrudeNormalizationAndBounds: {},
+  emptyAssemblyStepTriggerAndPhiClamp: {},
   passed: true,
 };
 
@@ -94,6 +95,10 @@ async function runTests() {
     prompt.includes('[[0,0],[60,0],[60,10],[10,10],[10,60],[0,60]]') &&
     prompt.includes('30');
   const containsBounds = prompt.includes('5000') && prompt.includes('2500');
+  const containsProgressiveRule =
+    /do NOT put all parts in step 1/i.test(prompt) &&
+    prompt.includes('parts: []') &&
+    prompt.includes('Example progressive assembly');
   const staysMillimeters =
     prompt.includes('MILLIMETERS') &&
     !/centimeters?/i.test(prompt) &&
@@ -105,6 +110,7 @@ async function runTests() {
     containsSchema,
     containsPrimitives,
     containsExtrudeExample,
+    containsProgressiveRule,
     containsBounds,
     staysMillimeters,
     containsPalettes,
@@ -113,6 +119,7 @@ async function runTests() {
       containsSchema &&
       containsPrimitives &&
       containsExtrudeExample &&
+      containsProgressiveRule &&
       containsBounds &&
       staysMillimeters &&
       containsPalettes,
@@ -1566,6 +1573,130 @@ async function runTests() {
       e2eBracketPart?.dimensions?.profile?.length === 6,
   };
   if (!testResults.extrudeNormalizationAndBounds.valid) {
+    testResults.passed = false;
+  }
+
+  // 35. Empty assembly step rejection + continuation retry + camera phi clamping + desk camera preservation
+  const emptyStep2Scene = {
+    schemaVersion: 1,
+    steps: [
+      {
+        stepNumber: 1,
+        title: 'Place Legs',
+        description: 'Place the four legs.',
+        parts: [
+          {
+            id: 's_leg_1',
+            name: 'Leg 1',
+            primitive: 'cylinder',
+            dimensions: { radius: 15, height: 435 },
+            position: { x: -110, y: 217.5, z: -110 },
+            rotation: { x: 0, y: 0, z: 0 },
+            color: 'brown',
+            material: 'oak',
+            step: 1,
+            qty: 1,
+          },
+        ],
+      },
+      {
+        stepNumber: 2,
+        title: 'Attach Seat',
+        description: 'Mount the seat.',
+        parts: [],
+      },
+    ],
+  };
+  const step2Filled = {
+    stepNumber: 2,
+    title: 'Attach Seat',
+    description: 'Mount the seat onto the legs.',
+    cameraPreset: { distance: 1200, phi: 30, theta: 0.85 },
+    parts: [
+      {
+        id: 's_seat',
+        name: 'Seat',
+        primitive: 'box',
+        dimensions: { width: 300, height: 30, depth: 300 },
+        position: { x: 0, y: 450, z: 0 },
+        rotation: { x: 0, y: 0, z: 0 },
+        color: 'brown',
+        material: 'oak',
+        step: 2,
+        qty: 1,
+      },
+    ],
+  };
+
+  const emptyStep2Errors = checkSceneCompleteness({ steps: emptyStep2Scene.steps });
+  const filledSceneErrors = checkSceneCompleteness({
+    steps: [emptyStep2Scene.steps[0], step2Filled],
+  });
+
+  // Continuation retry replaces empty step 2 and clamps phi 30 -> 1.3 while keeping theta 0.85
+  const contEmptyClient = new FakeModelClient([
+    [
+      JSON.stringify(emptyStep2Scene.steps[0]) + '\n',
+      JSON.stringify(emptyStep2Scene.steps[1]) + '\n',
+    ],
+    [JSON.stringify(step2Filled) + '\n'],
+  ]);
+  const resContEmpty = await generateScene('build a simple stool', contEmptyClient);
+
+  // Phi clamping unit check: phi 30 -> 1.3; phi 0.9 unchanged; theta preserved; desk camera unchanged
+  const phiTestScene = normalizeSceneToViewerUnits({
+    schemaVersion: 1,
+    steps: [
+      {
+        stepNumber: 1,
+        title: 'Phi High',
+        cameraPreset: { distance: 1000, phi: 30, theta: 1.25 },
+        parts: [emptyStep2Scene.steps[0].parts[0]],
+      },
+      {
+        stepNumber: 2,
+        title: 'Phi Normal',
+        cameraPreset: { distance: 1000, phi: 0.9, theta: 0.42 },
+        parts: [step2Filled.parts[0]],
+      },
+    ],
+  });
+  const deskPhis = DESK_SCENE.steps.map((s) => s.cameraPreset?.phi);
+  const expectedDeskPhis = [1.1, 1.0, 0.9, 0.85, 1.15, 0.95];
+  const deskCompletenessErrs = checkSceneCompleteness({ steps: DESK_SCENE.steps });
+
+  testResults.emptyAssemblyStepTriggerAndPhiClamp = {
+    emptyStep2ErrorCount: emptyStep2Errors.length,
+    filledSceneErrorCount: filledSceneErrors.length,
+    contSuccess: resContEmpty.success,
+    contStepCount: resContEmpty.steps.length,
+    contStep2PartsCount: resContEmpty.steps[1]?.parts?.length,
+    contRetriesCount: resContEmpty.retriesLogged.length,
+    contFinalPhi: resContEmpty.steps[1]?.cameraPreset?.phi,
+    contFinalTheta: resContEmpty.steps[1]?.cameraPreset?.theta,
+    clampedPhi30: phiTestScene.steps[0]?.cameraPreset?.phi,
+    preservedTheta125: phiTestScene.steps[0]?.cameraPreset?.theta,
+    unchangedPhi09: phiTestScene.steps[1]?.cameraPreset?.phi,
+    preservedTheta042: phiTestScene.steps[1]?.cameraPreset?.theta,
+    deskPhisMatch: JSON.stringify(deskPhis) === JSON.stringify(expectedDeskPhis),
+    deskCompletenessErrorCount: deskCompletenessErrs.length,
+    valid:
+      emptyStep2Errors.length > 0 &&
+      filledSceneErrors.length === 0 &&
+      resContEmpty.success === true &&
+      resContEmpty.steps.length === 2 &&
+      resContEmpty.steps[1]?.parts?.length === 1 &&
+      resContEmpty.retriesLogged.length === 1 &&
+      resContEmpty.steps[1]?.cameraPreset?.phi === 1.3 &&
+      resContEmpty.steps[1]?.cameraPreset?.theta === 0.85 &&
+      phiTestScene.steps[0]?.cameraPreset?.phi === 1.3 &&
+      phiTestScene.steps[0]?.cameraPreset?.theta === 1.25 &&
+      phiTestScene.steps[1]?.cameraPreset?.phi === 0.9 &&
+      phiTestScene.steps[1]?.cameraPreset?.theta === 0.42 &&
+      JSON.stringify(deskPhis) === JSON.stringify(expectedDeskPhis) &&
+      deskCompletenessErrs.length === 0,
+  };
+  if (!testResults.emptyAssemblyStepTriggerAndPhiClamp.valid) {
     testResults.passed = false;
   }
 
