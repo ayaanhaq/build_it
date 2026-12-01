@@ -64,6 +64,20 @@ class FrontendStreamingTests(unittest.TestCase):
         self.assertTrue(res["envFlagTrue"])
         self.assertTrue(res["valid"])
 
+    def test_viewer_keyboard_guard_and_live_routing(self):
+        res = self.data["viewerKeyboardAndLiveRouting"]
+        self.assertTrue(res["ignoresInput"])
+        self.assertTrue(res["ignoresTextarea"])
+        self.assertTrue(res["ignoresSelect"])
+        self.assertTrue(res["ignoresContentEditable"])
+        self.assertTrue(res["allowsCanvas"])
+        self.assertTrue(res["allowsNull"])
+        self.assertTrue(res["hasTotalStepsDep"])
+        self.assertTrue(res["checksEditableTarget"])
+        self.assertTrue(res["routesToStreamGenerateScene"])
+        self.assertTrue(res["noGetBuildSceneFallbackInSend"])
+        self.assertTrue(res["valid"])
+
     def test_frontend_source_has_no_gemini_client_or_key(self):
         src_dir = REPO_ROOT / "src"
         frontend_files = [

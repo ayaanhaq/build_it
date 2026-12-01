@@ -9,6 +9,8 @@ import {
 } from "../src/generate.ts";
 import { getBuildScene } from "../src/builds.ts";
 import { DESK_SCENE } from "../src/fixtures/desk.scene.ts";
+import { isEditableKeyboardTarget } from "../src/keyboardUtils.ts";
+import { readFileSync } from "node:fs";
 
 const results = {
   sseParserFixedAndSplit: {},
@@ -16,6 +18,7 @@ const results = {
   cancelStopsAppendStep: {},
   busy429Message: {},
   flagDefaultAndKeywordRouting: {},
+  viewerKeyboardAndLiveRouting: {},
   passed: true,
 };
 
@@ -358,6 +361,54 @@ async function runTests() {
       envFlagTrue,
       deskStepCount: deskFallback.steps.length,
       offlineStepCount: offlineGen.steps.length,
+      valid,
+    };
+    if (!valid) results.passed = false;
+  }
+
+  // 6. DeskBuilderViewer keyboard target guard + totalSteps dep, and App.tsx routes all requests to live generator
+  {
+    const ignoresInput = isEditableKeyboardTarget({ tagName: "INPUT" }) === true;
+    const ignoresTextarea = isEditableKeyboardTarget({ tagName: "TEXTAREA" }) === true;
+    const ignoresSelect = isEditableKeyboardTarget({ tagName: "SELECT" }) === true;
+    const ignoresContentEditable = isEditableKeyboardTarget({ tagName: "DIV", isContentEditable: true }) === true;
+    const allowsCanvas = isEditableKeyboardTarget({ tagName: "CANVAS", isContentEditable: false }) === false;
+    const allowsNull = isEditableKeyboardTarget(null) === false;
+
+    const viewerSrc = readFileSync(new URL("../src/DeskBuilderViewer.tsx", import.meta.url), "utf8");
+    const hasTotalStepsDep = /\[currentStep,\s*totalSteps/.test(viewerSrc);
+    const checksEditableTarget = viewerSrc.includes("isEditableKeyboardTarget(e.target)");
+
+    const appSrc = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
+    const sendStart = appSrc.indexOf("const handleSendMessage");
+    const sendEnd = appSrc.indexOf("const handleTriggerDemo", sendStart);
+    const handleSendBody = sendStart >= 0 && sendEnd > sendStart ? appSrc.slice(sendStart, sendEnd) : "";
+    const routesToStreamGenerateScene = handleSendBody.includes("streamGenerateScene(");
+    const noGetBuildSceneFallbackInSend = !handleSendBody.includes("getBuildScene(");
+
+    const valid =
+      ignoresInput &&
+      ignoresTextarea &&
+      ignoresSelect &&
+      ignoresContentEditable &&
+      allowsCanvas &&
+      allowsNull &&
+      hasTotalStepsDep &&
+      checksEditableTarget &&
+      routesToStreamGenerateScene &&
+      noGetBuildSceneFallbackInSend;
+
+    results.viewerKeyboardAndLiveRouting = {
+      ignoresInput,
+      ignoresTextarea,
+      ignoresSelect,
+      ignoresContentEditable,
+      allowsCanvas,
+      allowsNull,
+      hasTotalStepsDep,
+      checksEditableTarget,
+      routesToStreamGenerateScene,
+      noGetBuildSceneFallbackInSend,
       valid,
     };
     if (!valid) results.passed = false;

@@ -68,6 +68,21 @@ class GeminiClientTests(unittest.TestCase):
     def test_timeout_aborts_cleanly(self):
         self.assertTrue(self.data["timeoutAbort"]["valid"])
 
+    def test_sse_error_payload_redacts_api_key(self):
+        res = self.data["sseErrorSanitizesApiKey"]
+        self.assertTrue(res["isGeminiClientError"])
+        self.assertEqual(res["status"], 403)
+        self.assertFalse(res["containsKey"])
+        self.assertTrue(res["containsRedacted"])
+        self.assertTrue(res["valid"])
+
+    def test_normal_eof_does_not_abort_or_cancel_and_yields_full_text(self):
+        res = self.data["normalEofDoesNotAbortOrCancel"]
+        self.assertEqual(res["fullText"], "part-one-part-two")
+        self.assertFalse(res["wasAborted"])
+        self.assertFalse(res["wasCancelled"])
+        self.assertTrue(res["valid"])
+
     def test_cli_dry_run_prints_prompt_without_api_key(self):
         env = os.environ.copy()
         env.pop("GEMINI_API_KEY", None)

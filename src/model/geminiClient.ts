@@ -74,7 +74,7 @@ function sleep(ms: number): Promise<void> {
   });
 }
 
-function extractSseTexts(payload: string): string[] {
+function extractSseTexts(payload: string, apiKey: string = ""): string[] {
   const trimmed = payload.trim();
   if (!trimmed || trimmed === "[DONE]") {
     return [];
@@ -93,7 +93,7 @@ function extractSseTexts(payload: string): string[] {
       typeof parsed.error.message === "string"
         ? parsed.error.message
         : "Gemini API returned a stream error.";
-    throw new GeminiClientError(sanitizeErrorDetail(msg, ""), code);
+    throw new GeminiClientError(sanitizeErrorDetail(msg, apiKey), code);
   }
 
   const parts = parsed?.candidates?.[0]?.content?.parts;
@@ -116,7 +116,8 @@ function extractSseTexts(payload: string): string[] {
  * Handles events and JSON payloads split arbitrarily across chunk boundaries.
  */
 export async function* parseSseText(
-  chunks: AsyncIterable<string | Uint8Array> | Iterable<string | Uint8Array>
+  chunks: AsyncIterable<string | Uint8Array> | Iterable<string | Uint8Array>,
+  apiKey: string = ""
 ): AsyncGenerator<string, void, unknown> {
   const decoder = new TextDecoder();
   let buffer = "";
@@ -130,7 +131,7 @@ export async function* parseSseText(
       }
       const payload = dataLines.join("\n");
       dataLines = [];
-      return extractSseTexts(payload);
+      return extractSseTexts(payload, apiKey);
     }
     if (line.startsWith(":")) {
       return [];
@@ -176,7 +177,7 @@ export async function* parseSseText(
   if (dataLines.length > 0) {
     const payload = dataLines.join("\n");
     dataLines = [];
-    for (const text of extractSseTexts(payload)) {
+    for (const text of extractSseTexts(payload, apiKey)) {
       yield text;
     }
   }
@@ -184,13 +185,15 @@ export async function* parseSseText(
 
 async function* readBodyChunks(
   body: ReadableStream<Uint8Array>,
-  onCleanup?: () => void
+  onCleanup?: (reachedEof: boolean) => void
 ): AsyncGenerator<Uint8Array, void, unknown> {
   const reader = body.getReader();
+  let reachedEof = false;
   try {
     while (true) {
       const { value, done } = await reader.read();
       if (done) {
+        reachedEof = true;
         break;
       }
       if (value && value.byteLength > 0) {
@@ -198,17 +201,19 @@ async function* readBodyChunks(
       }
     }
   } finally {
-    try {
-      await reader.cancel();
-    } catch {
-      // Ignore cancellation errors during teardown
+    if (!reachedEof) {
+      try {
+        await reader.cancel();
+      } catch {
+        // Ignore cancellation errors during teardown
+      }
     }
     try {
       reader.releaseLock();
     } catch {
       // Ignore lock release errors
     }
-    onCleanup?.();
+    onCleanup?.(reachedEof);
   }
 }
 
@@ -306,13 +311,13 @@ export class GeminiModelClient implements ModelClient {
         }
 
         streamStarted = true;
-        const chunks = readBodyChunks(response.body, () => {
-          if (!completedCleanly && !controller.signal.aborted) {
+        const chunks = readBodyChunks(response.body, (reachedEof) => {
+          if (!reachedEof && !completedCleanly && !controller.signal.aborted) {
             controller.abort();
           }
         });
 
-        for await (const text of parseSseText(chunks)) {
+        for await (const text of parseSseText(chunks, this.apiKey)) {
           yield text;
         }
 

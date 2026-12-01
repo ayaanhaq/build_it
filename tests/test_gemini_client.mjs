@@ -15,6 +15,8 @@ const results = {
   parseSsePure: {},
   abortOnEarlyStop: {},
   timeoutAbort: {},
+  sseErrorSanitizesApiKey: {},
+  normalEofDoesNotAbortOrCancel: {},
   passed: true,
 };
 
@@ -335,6 +337,105 @@ async function runTests() {
       caught instanceof GeminiClientError &&
       caught.message.includes("timed out");
     results.timeoutAbort = { wasAborted, message: caught?.message, valid };
+    if (!valid) results.passed = false;
+  }
+
+  // 10. SSE error payload containing API key redacts the key via sanitizeErrorDetail
+  {
+    const secretKey = "AIzaSecretStreamKey_998877";
+    const errorSsePayload =
+      "data: " +
+      JSON.stringify({
+        error: {
+          code: 403,
+          message: `API key ${secretKey} is not valid for this endpoint.`,
+        },
+      }) +
+      "\n\n";
+
+    const fakeFetch = async () =>
+      new Response(makeStream([errorSsePayload]), {
+        status: 200,
+        headers: { "Content-Type": "text/event-stream" },
+      });
+
+    const client = new GeminiModelClient({
+      apiKey: secretKey,
+      fetch: fakeFetch,
+      maxRetries: 0,
+    });
+
+    let caught = null;
+    try {
+      for await (const _ of client.generateStream("error sse")) {
+        // should throw
+      }
+    } catch (err) {
+      caught = err;
+    }
+
+    const msg = String(caught?.message ?? "");
+    const valid =
+      caught instanceof GeminiClientError &&
+      caught.status === 403 &&
+      !msg.includes(secretKey) &&
+      msg.includes("[REDACTED]");
+
+    results.sseErrorSanitizesApiKey = {
+      isGeminiClientError: caught instanceof GeminiClientError,
+      status: caught?.status,
+      message: msg,
+      containsKey: msg.includes(secretKey),
+      containsRedacted: msg.includes("[REDACTED]"),
+      valid,
+    };
+    if (!valid) results.passed = false;
+  }
+
+  // 11. Normal EOF on response body does not abort AbortController or cancel reader and yields full text
+  {
+    let wasAborted = false;
+    let wasCancelled = false;
+    const fakeFetch = async (_url, init) => {
+      init?.signal?.addEventListener("abort", () => {
+        wasAborted = true;
+      });
+      const stream = new ReadableStream({
+        start(controller) {
+          const enc = new TextEncoder();
+          controller.enqueue(enc.encode(sseData("part-one-")));
+          controller.enqueue(enc.encode(sseData("part-two")));
+          controller.close();
+        },
+        cancel() {
+          wasCancelled = true;
+        },
+      });
+      return new Response(stream, { status: 200 });
+    };
+
+    const client = new GeminiModelClient({
+      apiKey: "test-secret-eof",
+      fetch: fakeFetch,
+    });
+
+    const collected = [];
+    for await (const piece of client.generateStream("normal eof test")) {
+      collected.push(piece);
+    }
+
+    const fullText = collected.join("");
+    const valid =
+      fullText === "part-one-part-two" &&
+      wasAborted === false &&
+      wasCancelled === false;
+
+    results.normalEofDoesNotAbortOrCancel = {
+      fullText,
+      wasAborted,
+      wasCancelled,
+      valid,
+    };
     if (!valid) results.passed = false;
   }
 
