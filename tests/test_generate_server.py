@@ -78,6 +78,22 @@ class GenerateServerTests(unittest.TestCase):
         self.assertFalse(res["containsHeader"])
         self.assertTrue(res["valid"])
 
+    def test_valid_slice1_netlist_streams_four_derived_steps(self):
+        res = self.data["validSlice1NetlistStreamsFourDerivedSteps"]
+        self.assertEqual(res["status"], 200)
+        self.assertEqual(res["stepCount"], 4)
+        self.assertEqual(res["modelCallCount"], 1)
+        self.assertTrue(res["envStrippedKey"])
+        self.assertTrue(res["valid"])
+
+    def test_invalid_slice1_netlist_writes_log_and_streams_no_steps(self):
+        res = self.data["invalidSlice1NetlistWritesLogAndStreamsNoSteps"]
+        self.assertEqual(res["fileCount"], 1)
+        self.assertEqual(res["stepCount"], 0)
+        self.assertIn("GPIO rated limit", res["errorMessage"])
+        self.assertFalse(res["containsKey"])
+        self.assertTrue(res["valid"])
+
 
 if __name__ == "__main__":
     unittest.main()

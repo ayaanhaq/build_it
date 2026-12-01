@@ -175,7 +175,7 @@ Supporting an addressable 5 V WS2812B matrix driven by a 3.3 V Raspberry Pi adds
 3. **Decoupling Capacitor:**
    - Require a bulk capacitor across `5V` and `GND` near the matrix power input (e.g., $\ge 470\ \mu\text{F}$ electrolytic rated $\ge 6.3\ \text{V}$, commonly $1000\ \mu\text{F}$ 6.3 V+ per NeoPixel guides), plus verify capacitor polarity (`anode`/`pos` on `5V`, `cathode`/`neg` on `GND`).
 4. **Power Injection Points:**
-   - When $I_{\text{matrix\_max}}$ exceeds a single connector/trace limit (e.g., $> 2000\ \text{mA}$ or matrix size $> 64$ LEDs at full white), require multiple `5V`/`GND` injection nets (or explicit `power_injection` pins) connected to the external 5 V PSU rather than a single feed.
+   - When $I_{\text{matrix\_max}}$ exceeds a single connector/trace limit (e.g., $> 1000\ \text{mA}$), require multiple `5V`/`GND` injection nets (or explicit `power_injection` pins) connected to the external 5 V PSU rather than a single feed.
 5. **Data Line Series Resistor (Recommended):**
    - Warn if no series damping resistor (~$300\text{–}470\ \Omega$) is placed between the level shifter output and `matrix.DIN`.
 
@@ -213,7 +213,7 @@ Supporting an addressable 5 V WS2812B matrix driven by a 3.3 V Raspberry Pi adds
    - *Recommended default:* **Always enforce worst-case 100% full-white current** (`60 mA/LED` or verified datasheet value) because a microcontroller crash/boot glitch can drive pixels at full brightness.
 6. **Power Injection Threshold:**
    What conservative single-feed current limit should trigger the multi-point power injection rule for WS2812B matrices?
-   - *Recommended default:* **2000 mA (2.0 A) max per injection point** (approx. 33 LEDs at 60 mA worst-case) until board trace specs are verified.
+   - *Recommended default:* **1000 mA (1.0 A) max per injection point** (approx. 16 LEDs at 60 mA worst-case) until board trace specs are verified.
 
 ---
 

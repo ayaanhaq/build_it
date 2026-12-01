@@ -1,8 +1,9 @@
 import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { startGenerateServer } from "../server/generateServer.ts";
+import { startGenerateServer, buildSafeCheckerEnv } from "../server/generateServer.ts";
 import { FakeModelClient } from "../src/generatePipeline.ts";
+import { deriveStepsFromNetlist } from "../src/netlistSteps.ts";
 
 const results = {
   validStreamsStepAndDone: {},
@@ -13,6 +14,8 @@ const results = {
   missingKeyReturns500: {},
   portEnvOverrideRespected: {},
   failedStepsWriteSanitizedFailureLog: {},
+  validSlice1NetlistStreamsFourDerivedSteps: {},
+  invalidSlice1NetlistWritesLogAndStreamsNoSteps: {},
   passed: true,
 };
 
@@ -489,6 +492,154 @@ async function runTests() {
         attemptNumbers: attempts.map((a) => a.attempt),
         containsKey: logContent.includes(fakeKey),
         containsHeader: logContent.includes("HEADER_SECRET_DO_NOT_LOG"),
+        valid,
+      };
+      if (!valid) results.passed = false;
+    } finally {
+      await closeServer(server);
+      rmSync(tempLogDir, { recursive: true, force: true });
+    }
+  }
+
+  // 9. Valid Slice 1 LED netlist passes checker.py (-I subprocess), derives 4 steps deterministically, and omits API key from subprocess env
+  {
+    const fakeKey = "FAKE_NETLIST_KEY_999";
+    const validNetlistJson = JSON.stringify({
+      name: "blink_led",
+      parts: { pi: "raspberry_pi_4", led1: "led", r1: "resistor" },
+      values: { r1: 330 },
+      nets: {
+        SIGNAL: ["pi.GPIO17", "r1.a"],
+        LED_ANODE: ["r1.b", "led1.anode"],
+        GND: ["pi.GND", "led1.cathode"],
+      },
+    });
+    const fakeClient = new FakeModelClient([[validNetlistJson]]);
+    const safeEnv = buildSafeCheckerEnv({
+      PATH: "/usr/bin",
+      GEMINI_API_KEY: fakeKey,
+      GROQ_API_KEY: fakeKey,
+      BUILDMVP_API_KEY: fakeKey,
+    });
+    const envStrippedKey =
+      !("GEMINI_API_KEY" in safeEnv) &&
+      !("GROQ_API_KEY" in safeEnv) &&
+      !("BUILDMVP_API_KEY" in safeEnv) &&
+      safeEnv.PATH === "/usr/bin";
+
+    const directDerived = deriveStepsFromNetlist(JSON.parse(validNetlistJson));
+    const { server, url } = await startGenerateServer({
+      port: 0,
+      env: { GEMINI_API_KEY: fakeKey },
+      clientFactory: () => fakeClient,
+    });
+
+    try {
+      const resp = await fetch(`${url}/api/generate`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Origin: "http://localhost:5173",
+        },
+        body: JSON.stringify({ request: "light an LED from a Raspberry Pi GPIO pin" }),
+      });
+
+      const bodyText = await resp.text();
+      const events = parseSseBlockList(bodyText);
+      const stepEvents = events.filter((e) => e.event === "step");
+      const doneEvent = events.find((e) => e.event === "done");
+
+      const valid =
+        resp.status === 200 &&
+        envStrippedKey &&
+        fakeClient.recordedPrompts.length === 1 &&
+        directDerived.length === 4 &&
+        stepEvents.length === 4 &&
+        stepEvents[0].data.parts.some((p) => p.primitive === "cylinder" && p.id.includes("led")) &&
+        stepEvents[1].data.description.includes("pi.GPIO17") &&
+        stepEvents[1].data.description.includes("330") &&
+        stepEvents[1].data.description.includes("orange") &&
+        stepEvents[2].data.description.includes("led1.anode") &&
+        stepEvents[2].data.description.includes("led1.cathode") &&
+        stepEvents[3].data.description.includes("continuity") &&
+        stepEvents[3].data.description.includes("pi.GPIO17") &&
+        stepEvents[3].data.description.includes("led1.cathode") &&
+        doneEvent?.data?.complete === true &&
+        doneEvent?.data?.stepCount === 4;
+
+      results.validSlice1NetlistStreamsFourDerivedSteps = {
+        status: resp.status,
+        stepCount: stepEvents.length,
+        modelCallCount: fakeClient.recordedPrompts.length,
+        envStrippedKey,
+        valid,
+      };
+      if (!valid) results.passed = false;
+    } finally {
+      await closeServer(server);
+    }
+  }
+
+  // 10. Invalid netlist (GPIO overcurrent 47 ohm) fails checker.py, writes redacted failed-netlist log, and emits 0 steps
+  {
+    const tempLogDir = mkdtempSync(join(tmpdir(), "build-it-netlist-log-"));
+    const fakeKey = "FAKE_NETLIST_FAIL_KEY_777";
+    const badNetlistJson = JSON.stringify({
+      name: "bad_led_47ohm",
+      parts: { pi: "raspberry_pi_4", led1: "led", r1: "resistor" },
+      values: { r1: 47 },
+      nets: {
+        SIGNAL: ["pi.GPIO17", "r1.a"],
+        LED_ANODE: ["r1.b", "led1.anode"],
+        GND: ["pi.GND", "led1.cathode"],
+      },
+    });
+    const { server, url } = await startGenerateServer({
+      port: 0,
+      logDir: tempLogDir,
+      env: { GEMINI_API_KEY: fakeKey },
+      clientFactory: () => new FakeModelClient([[`${badNetlistJson}\n// ${fakeKey}`]]),
+    });
+
+    try {
+      const resp = await fetch(`${url}/api/generate`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Origin: "http://localhost:5173",
+        },
+        body: JSON.stringify({ request: "light an LED from a Raspberry Pi GPIO pin" }),
+      });
+
+      const bodyText = await resp.text();
+      const events = parseSseBlockList(bodyText);
+      const stepEvents = events.filter((e) => e.event === "step");
+      const errorEvent = events.find((e) => e.event === "error");
+
+      const files = readdirSync(tempLogDir).filter((f) =>
+        /^failed-netlist-.*\.json$/.test(f)
+      );
+      const logContent =
+        files.length === 1 ? readFileSync(join(tempLogDir, files[0]), "utf8") : "";
+      const parsedLog = logContent ? JSON.parse(logContent) : null;
+
+      const valid =
+        files.length === 1 &&
+        stepEvents.length === 0 &&
+        errorEvent?.data?.complete === false &&
+        errorEvent?.data?.stepCount === 0 &&
+        typeof errorEvent?.data?.message === "string" &&
+        errorEvent.data.message.includes("GPIO rated limit") &&
+        Array.isArray(parsedLog?.errors) &&
+        parsedLog.errors.some((e) => e.includes("GPIO rated limit")) &&
+        parsedLog?.netlist?.values?.r1 === 47 &&
+        !logContent.includes(fakeKey);
+
+      results.invalidSlice1NetlistWritesLogAndStreamsNoSteps = {
+        fileCount: files.length,
+        stepCount: stepEvents.length,
+        errorMessage: errorEvent?.data?.message,
+        containsKey: logContent.includes(fakeKey),
         valid,
       };
       if (!valid) results.passed = false;

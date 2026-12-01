@@ -1,0 +1,45 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Netlist",
+  "description": "Deterministic electronics netlist schema proposed by the model and validated by checker.py before wiring steps are derived.",
+  "type": "object",
+  "required": ["name", "parts", "nets"],
+  "properties": {
+    "name": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Human-readable identifier for the circuit build."
+    },
+    "parts": {
+      "type": "object",
+      "minProperties": 1,
+      "description": "Mapping of component instance IDs (e.g. 'pi', 'r1', 'led1') to component types in parts.json.",
+      "additionalProperties": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "values": {
+      "type": "object",
+      "description": "Mapping of component instance IDs to numeric parameter values (e.g. resistance in Ohms).",
+      "additionalProperties": {
+        "type": "number",
+        "exclusiveMinimum": 0
+      }
+    },
+    "nets": {
+      "type": "object",
+      "minProperties": 1,
+      "description": "Electrical nets mapping net names to lists of connected pins in '<part_id>.<pin>' notation.",
+      "additionalProperties": {
+        "type": "array",
+        "minItems": 1,
+        "items": {
+          "type": "string",
+          "pattern": "^[^.\\s]+\\.[^.\\s]+$"
+        }
+      }
+    }
+  },
+  "additionalProperties": false
+}

@@ -16,17 +16,25 @@ import {
   type Server,
   type ServerResponse,
 } from "node:http";
+import { spawn, spawnSync } from "node:child_process";
 import { mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   ALLOWED_PALETTE_NAMES,
   buildPrompt,
+  extractBraceBalancedObjects,
   generateScene,
   type ModelClient,
   type ModelGenerateOptions,
   type ModelStreamMetadata,
 } from "../src/generatePipeline.ts";
+import {
+  buildNetlistPrompt,
+  deriveStepsFromNetlist,
+  isElectronicsNetlistRequest,
+  type Netlist,
+} from "../src/netlistSteps.ts";
 import { PRIMITIVE_BOUNDS } from "../src/sceneValidator.ts";
 import {
   createProviderModelClient,
@@ -52,8 +60,18 @@ export interface GenerateServerDependencies {
     model?: string;
   }) => ModelClient;
   schema?: unknown;
+  netlistSchema?: unknown;
+  partsLibrary?: unknown;
+  checkerPath?: string;
+  pythonBin?: string;
   port?: number;
   logDir?: string;
+}
+
+export interface CheckerSubprocessResult {
+  ok: boolean;
+  errors: string[];
+  warnings: string[];
 }
 
 export interface FailedStepAttemptLog {
@@ -115,6 +133,138 @@ class HttpRequestError extends Error {
 export function loadSceneSchema(): unknown {
   const schemaUrl = new URL("../schemas/scene.schema.json", import.meta.url);
   return JSON.parse(readFileSync(schemaUrl, "utf8"));
+}
+
+export function loadNetlistSchema(): unknown {
+  const schemaUrl = new URL("../schemas/netlist.schema.json", import.meta.url);
+  return JSON.parse(readFileSync(schemaUrl, "utf8"));
+}
+
+export function loadPartsLibrary(): unknown {
+  const partsUrl = new URL("../parts.json", import.meta.url);
+  return JSON.parse(readFileSync(partsUrl, "utf8"));
+}
+
+function getDefaultCheckerPath(): string {
+  return fileURLToPath(new URL("../checker.py", import.meta.url));
+}
+
+export function resolvePythonBinary(): string {
+  for (const candidate of ["python3", "python"]) {
+    const res = spawnSync(candidate, ["--version"], { stdio: "ignore" });
+    if (res.status === 0) {
+      return candidate;
+    }
+  }
+  return "python3";
+}
+
+export function buildSafeCheckerEnv(
+  env: Record<string, string | undefined>
+): Record<string, string> {
+  const safe: Record<string, string> = {};
+  for (const [key, val] of Object.entries(env)) {
+    if (typeof val !== "string") continue;
+    const upper = key.toUpperCase();
+    if (
+      upper.includes("KEY") ||
+      upper.includes("SECRET") ||
+      upper.includes("TOKEN")
+    ) {
+      continue;
+    }
+    safe[key] = val;
+  }
+  return safe;
+}
+
+export async function runPythonChecker(
+  netlist: unknown,
+  options: {
+    checkerPath?: string;
+    pythonBin?: string;
+    env?: Record<string, string | undefined>;
+  } = {}
+): Promise<CheckerSubprocessResult> {
+  const pyBin = options.pythonBin ?? resolvePythonBinary();
+  const checkerPath = options.checkerPath ?? getDefaultCheckerPath();
+  const safeEnv = buildSafeCheckerEnv(options.env ?? process.env);
+
+  return new Promise<CheckerSubprocessResult>((resolve) => {
+    const child = spawn(pyBin, ["-I", checkerPath], {
+      env: safeEnv,
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+
+    let stdout = "";
+    let stderr = "";
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
+    child.stdout.on("data", (chunk: string) => {
+      stdout += chunk;
+    });
+    child.stderr.on("data", (chunk: string) => {
+      stderr += chunk;
+    });
+
+    child.on("error", (err) => {
+      resolve({
+        ok: false,
+        errors: [`Failed to run checker.py subprocess: ${err.message}`],
+        warnings: [],
+      });
+    });
+
+    child.on("close", () => {
+      try {
+        const parsed = JSON.parse(stdout.trim()) as Partial<CheckerSubprocessResult>;
+        resolve({
+          ok: Boolean(parsed.ok),
+          errors: Array.isArray(parsed.errors) ? parsed.errors.map(String) : [],
+          warnings: Array.isArray(parsed.warnings) ? parsed.warnings.map(String) : [],
+        });
+      } catch {
+        const detail = stderr.trim() || stdout.trim() || "Checker returned invalid JSON.";
+        resolve({
+          ok: false,
+          errors: [detail],
+          warnings: [],
+        });
+      }
+    });
+
+    child.stdin.write(JSON.stringify(netlist));
+    child.stdin.end();
+  });
+}
+
+function writeFailedNetlistLog(
+  logDir: string,
+  request: string,
+  netlist: unknown,
+  errors: string[],
+  warnings: string[],
+  rawModelOutput: string,
+  secrets?: string[]
+): string {
+  mkdirSync(logDir, { recursive: true });
+  const timestamp = new Date().toISOString();
+  const safeStamp = timestamp.replace(/[:.]/g, "-");
+  const logPath = join(logDir, `failed-netlist-${safeStamp}.json`);
+  const payload = {
+    timestamp,
+    request: redactSecret(request, secrets),
+    netlist: redactValue(netlist, secrets),
+    errors: errors.map((e) => redactSecret(e, secrets)),
+    warnings: warnings.map((w) => redactSecret(w, secrets)),
+    rawModelOutput: redactSecret(rawModelOutput, secrets),
+  };
+  const serialized = redactSecret(
+    JSON.stringify(payload, null, 2) + "\n",
+    secrets
+  );
+  writeFileSync(logPath, serialized, "utf8");
+  return logPath;
 }
 
 export function parsePort(
@@ -271,6 +421,8 @@ export function createGenerateServer(
   const provider = resolveLlmProvider(env);
   const providerSpec = getProviderEnvSpec(provider);
   const schema = deps.schema ?? loadSceneSchema();
+  const netlistSchema = deps.netlistSchema ?? loadNetlistSchema();
+  const partsLibrary = deps.partsLibrary ?? loadPartsLibrary();
   const logDir = deps.logDir ?? getDefaultLogDir();
   let isGenerating = false;
 
@@ -480,6 +632,132 @@ export function createGenerateServer(
     let stepCount = 0;
 
     try {
+      if (isElectronicsNetlistRequest(trimmedRequest)) {
+        const netlistPrompt = buildNetlistPrompt(
+          trimmedRequest,
+          netlistSchema,
+          partsLibrary
+        );
+        const chunks: string[] = [];
+        for await (const chunk of guardedClient.generateStream(netlistPrompt, {
+          maxTokens: 4096,
+        })) {
+          chunks.push(chunk);
+        }
+        const rawModelOutput = chunks.join("");
+        let parsedNetlist: unknown = null;
+        let parseError: string | null = null;
+
+        for await (const item of extractBraceBalancedObjects([rawModelOutput])) {
+          if (item.error) {
+            parseError = item.error;
+            break;
+          }
+          if (item.objectText) {
+            try {
+              parsedNetlist = JSON.parse(item.objectText);
+              break;
+            } catch (e: unknown) {
+              parseError =
+                e instanceof Error ? `Invalid netlist JSON: ${e.message}` : "Invalid netlist JSON.";
+            }
+          }
+        }
+
+        if (clientDisconnected || res.writableEnded) {
+          return;
+        }
+
+        if (
+          !parsedNetlist ||
+          typeof parsedNetlist !== "object" ||
+          Array.isArray(parsedNetlist)
+        ) {
+          const errMsg = redactSecret(
+            parseError ?? "Model did not return a valid netlist JSON object.",
+            secretsForRedaction
+          );
+          try {
+            const logPath = writeFailedNetlistLog(
+              logDir,
+              trimmedRequest,
+              parsedNetlist,
+              [errMsg],
+              [],
+              rawModelOutput,
+              secretsForRedaction
+            );
+            process.stderr.write(`Saved failed netlist log: ${logPath}\n`);
+          } catch {}
+          res.write(
+            formatSseEvent(
+              "error",
+              { message: errMsg, complete: false, stepCount: 0 },
+              secretsForRedaction
+            )
+          );
+          res.end();
+          return;
+        }
+
+        const checkerResult = await runPythonChecker(parsedNetlist, {
+          checkerPath: deps.checkerPath,
+          pythonBin: deps.pythonBin,
+          env,
+        });
+
+        if (clientDisconnected || res.writableEnded) {
+          return;
+        }
+
+        if (!checkerResult.ok || checkerResult.errors.length > 0) {
+          const errMsg = redactSecret(
+            checkerResult.errors.join("; ") || "Netlist failed electrical safety check.",
+            secretsForRedaction
+          );
+          try {
+            const logPath = writeFailedNetlistLog(
+              logDir,
+              trimmedRequest,
+              parsedNetlist,
+              checkerResult.errors,
+              checkerResult.warnings,
+              rawModelOutput,
+              secretsForRedaction
+            );
+            process.stderr.write(`Saved failed netlist log: ${logPath}\n`);
+          } catch {}
+          res.write(
+            formatSseEvent(
+              "error",
+              { message: errMsg, complete: false, stepCount: 0 },
+              secretsForRedaction
+            )
+          );
+          res.end();
+          return;
+        }
+
+        const derivedSteps = deriveStepsFromNetlist(parsedNetlist as Netlist);
+        for (const step of derivedSteps) {
+          stepCount++;
+          if (!clientDisconnected && !res.writableEnded) {
+            res.write(formatSseEvent("step", step, secretsForRedaction));
+          }
+        }
+        if (!clientDisconnected && !res.writableEnded) {
+          res.write(
+            formatSseEvent(
+              "done",
+              { complete: true, stepCount },
+              secretsForRedaction
+            )
+          );
+          res.end();
+        }
+        return;
+      }
+
       const result = await generateScene(trimmedRequest, guardedClient, {
         schema,
         primitiveTable: PRIMITIVE_BOUNDS,
