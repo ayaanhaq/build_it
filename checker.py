@@ -1,4 +1,5 @@
 import json
+import sys
 from pathlib import Path
 
 
@@ -64,16 +65,26 @@ def check_with_warnings(netlist, lib):
     # If datasheet extraction leaves an absolute maximum unverified on a GPIO or power pin, REJECT the design.
     # Conservative defaults are reserved for operating estimates on general driver/output/sink pins, not limits.
     checked_pins = set()
+    checked_parts = set()
     for net_name, pin_list in nets.items():
         for pin_ref in pin_list:
             if pin_ref in checked_pins:
                 continue
             checked_pins.add(pin_ref)
-            _, _, pinfo = _get_pin_info(pin_ref, parts, lib)
+            p_id, ctype, pinfo = _get_pin_info(pin_ref, parts, lib)
             if not pinfo:
                 continue
+            cinfo = lib.get(ctype, {})
             role = pinfo.get("role")
+            pin_unverified_flag = pinfo.get("verified") is False
+            part_unverified_flag = cinfo.get("verified") is False and pinfo.get("verified") is not True
+
             if role == "gpio":
+                if pin_unverified_flag or part_unverified_flag:
+                    errors.append(
+                        f"Fail-closed: GPIO pin '{pin_ref}' has verified=false; "
+                        "hardware safety requires verified limit"
+                    )
                 for field in ("max_source_ma", "level"):
                     if pinfo.get(field) == "UNVERIFIED":
                         errors.append(
@@ -81,12 +92,31 @@ def check_with_warnings(netlist, lib):
                             "hardware safety requires verified limit"
                         )
             elif role == "power":
+                if pin_unverified_flag or part_unverified_flag:
+                    errors.append(
+                        f"Fail-closed: Power pin '{pin_ref}' has verified=false; "
+                        "hardware safety requires verified limit"
+                    )
                 for field in ("v", "max_source_ma"):
                     if pinfo.get(field) == "UNVERIFIED":
                         errors.append(
                             f"Fail-closed: Power pin '{pin_ref}' has unverified absolute maximum '{field}'; "
                             "hardware safety requires verified limit"
                         )
+            elif (pin_unverified_flag or part_unverified_flag) and p_id not in checked_parts:
+                # Non-critical parts with conservative defaults (output/signal_out, sink, led)
+                # are handled in Rules 6-8 with warnings; other unverified parts fail closed.
+                has_conservative_path = (
+                    ctype == "led"
+                    or role in ("output", "signal_out", "ground")
+                    or "max_sink_ma" in pinfo
+                )
+                if not has_conservative_path:
+                    checked_parts.add(p_id)
+                    errors.append(
+                        f"Fail-closed: Part '{p_id}' ({ctype}) has unverified electrical values (verified: false); "
+                        "no conservative default available"
+                    )
 
     # 3. Pin on at most one net
     seen_pins = {}
@@ -130,7 +160,7 @@ def check_with_warnings(netlist, lib):
             # Check for 5V sensor output
             cinfo = lib.get(ctype, {})
             is_sensor = cinfo.get("is_sensor", False) is True
-            is_5v_output = (level == 5.0 or v == 5.0) and role == "output"
+            is_5v_output = (level == 5.0 or v == 5.0) and role in ("output", "signal_out")
             if is_sensor and is_5v_output:
                 sensor_5v_pins.append(pin_ref)
             elif role == "gpio" and level == 3.3:
@@ -335,13 +365,17 @@ def check_with_warnings(netlist, lib):
 
                 v_source = level if level is not None else v
                 if isinstance(v_source, (int, float)):
-                    vf = lib.get("led", {}).get("vf", 2.0)
+                    led_lib = lib.get(ctype if ctype == "led" else "led", {})
+                    vf = led_lib.get("vf", 2.0)
                     r_ohms = values.get(resistor_part_id, 0)
                     if r_ohms and r_ohms > 0:
                         current_ma = (v_source - vf) / r_ohms * 1000.0
-                        if role in ("gpio", "output"):
+                        if role in ("gpio", "output", "signal_out"):
                             raw_max = driver_info.get("max_source_ma")
-                            if raw_max == "UNVERIFIED":
+                            if raw_max == "UNVERIFIED" or (
+                                role in ("output", "signal_out")
+                                and driver_info.get("verified") is False
+                            ):
                                 warn_msg = (
                                     f"Limit 'max_source_ma' on '{p_ref}' is UNVERIFIED; "
                                     f"using conservative default of {DEFAULT_UNVERIFIED_MAX_SOURCE_MA} mA"
@@ -361,7 +395,7 @@ def check_with_warnings(netlist, lib):
                                 )
 
                         raw_led_max = lib.get("led", {}).get("max_ma", 20)
-                        if raw_led_max == "UNVERIFIED":
+                        if raw_led_max == "UNVERIFIED" or lib.get("led", {}).get("verified") is False:
                             warn_msg = (
                                 f"Limit 'max_ma' on LED '{part_id}' is UNVERIFIED; "
                                 f"using conservative default of 10.0 mA"
@@ -421,3 +455,16 @@ def check_with_warnings(netlist, lib):
 def check(netlist, lib):
     errors, _ = check_with_warnings(netlist, lib)
     return errors
+
+
+if __name__ == "__main__":
+    try:
+        raw_input = sys.stdin.read()
+        candidate_netlist = json.loads(raw_input)
+        parts_lib = load_parts()
+        errs, warns = check_with_warnings(candidate_netlist, parts_lib)
+        print(json.dumps({"ok": len(errs) == 0, "errors": errs, "warnings": warns}))
+        sys.exit(0 if len(errs) == 0 else 1)
+    except Exception as exc:
+        print(json.dumps({"ok": False, "errors": [str(exc)], "warnings": []}))
+        sys.exit(1)
