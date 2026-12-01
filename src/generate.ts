@@ -323,7 +323,14 @@ export async function streamGenerateScene(
         return false;
       }
       if (evt.type === "step") {
-        steps.push(evt.step);
+        const existingIdx = steps.findIndex(
+          (s) => s.stepNumber === evt.step.stepNumber
+        );
+        if (existingIdx >= 0) {
+          steps[existingIdx] = evt.step;
+        } else {
+          steps.push(evt.step);
+        }
         options.viewer?.appendStep(evt.step);
         options.onStep?.(evt.step, steps.length);
       } else if (evt.type === "done") {

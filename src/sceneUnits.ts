@@ -27,6 +27,8 @@ export const MIN_CAMERA_DISTANCE_EXTENT_FACTOR = 1.6;
 export const MIN_CAMERA_DISTANCE = MIN_CAMERA_DISTANCE_EXTENT_FACTOR * 1;
 export const MAX_CAMERA_DISTANCE = 400;
 export const DEFAULT_CAMERA_PHI = 1.0;
+export const MIN_CAMERA_PHI = 0.6;
+export const MAX_CAMERA_PHI = 1.3;
 export const DEFAULT_CAMERA_THETA = 0.6;
 
 const NON_SPATIAL_DIMENSION_KEYS = new Set([
@@ -409,10 +411,14 @@ export function normalizeStepToViewerUnits(
       )
     : computedTargetDistance;
 
+  const clampedPhi = hasPhi
+    ? Math.min(MAX_CAMERA_PHI, Math.max(MIN_CAMERA_PHI, rawPreset.phi))
+    : DEFAULT_CAMERA_PHI;
+
   normalizedStep.cameraPreset = {
     ...(rawPreset && typeof rawPreset === "object" ? rawPreset : {}),
     distance: clampedDistance,
-    phi: hasPhi ? rawPreset.phi : DEFAULT_CAMERA_PHI,
+    phi: clampedPhi,
     theta: hasTheta ? rawPreset.theta : DEFAULT_CAMERA_THETA,
   };
 
@@ -422,8 +428,9 @@ export function normalizeStepToViewerUnits(
 /**
  * Purely converts millimeter scene coordinates into viewer units (centimeters)
  * by dividing every spatial dimension, position component, and cameraPreset.distance
- * by MM_PER_VIEWER_UNIT (10), and clamping per-step cameraPreset.distance against
- * the cumulative visible bounding box. Leaves phi, theta, rotation, qty, and segment/coil counts untouched.
+ * by MM_PER_VIEWER_UNIT (10), clamping per-step cameraPreset.distance against
+ * the cumulative visible bounding box, and clamping cameraPreset.phi to [0.6, 1.3] radians.
+ * Leaves theta, rotation, qty, and segment/coil counts untouched.
  */
 export function normalizeSceneToViewerUnits(scene: Scene): Scene {
   if (!scene || typeof scene !== "object") {

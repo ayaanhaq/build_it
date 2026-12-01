@@ -140,6 +140,9 @@ export function buildPrompt(
     "=== OUTPUT FORMAT ===",
     "Output each step as a single newline-delimited JSON line conforming to the SceneStep schema.",
     "In step 1's description, name all major structural part groups that the complete assembly will include (e.g., side panels, top panel, bottom panel, shelves, back panel, legs, rails, or drawers as appropriate).",
+    "Introduce parts progressively in the step where they are assembled—do NOT put all parts in step 1. Step 1 may introduce only the base parts.",
+    "Every step after step 1 MUST add at least one new part in 'parts' (do NOT emit parts: [] after step 1; scenes with empty assembly steps are rejected).",
+    "Example progressive assembly (stool): step 1 introduces only the base legs (parts: [leg_1, leg_2, leg_3, leg_4]); step 2 attaches the seat onto the legs (parts: [seat]).",
     "Emit sequential steps covering every planned part group and closing any enclosure panels before ending the stream.",
     "Do not wrap lines in markdown code blocks.",
   ].join("\n");
@@ -596,6 +599,7 @@ export interface ContinuationPromptInput {
   missingErrors: string[];
   previousSteps: SceneStep[];
   schema?: unknown;
+  emptyStepNumbers?: number[];
 }
 
 /**
@@ -614,11 +618,19 @@ export function buildContinuationPrompt(input: ContinuationPromptInput): string 
           return p?.name || p?.id || "unnamed";
         })
       : [];
-    return `  - Step ${prev.stepNumber} (${prev.title}): ${partNames.join(", ")}`;
+    return `  - Step ${prev.stepNumber} (${prev.title}): ${
+      partNames.length > 0 ? partNames.join(", ") : "(empty parts: [])"
+    }`;
   });
 
+  const emptySteps = input.emptyStepNumbers ?? [];
+  const directiveLine =
+    emptySteps.length > 0
+      ? `Steps [${emptySteps.join(", ")}] currently have empty parts ([]). Emit replacement newline-delimited JSON SceneStep object(s) for step(s) [${emptySteps.join(", ")}] so every step after step 1 adds at least one new part.`
+      : `Continue from step ${input.nextStepNumber} and emit newline-delimited JSON SceneStep objects for the remaining missing components needed to finish the build.`;
+
   const lines = [
-    "The generated 3D build stopped early and is incomplete:",
+    "The generated 3D build stopped early or left assembly steps empty and is incomplete:",
     errorsFormatted,
     "",
     `Original Request: ${input.originalRequest}`,
@@ -638,7 +650,8 @@ export function buildContinuationPrompt(input: ContinuationPromptInput): string 
     "=== EXAMPLE VALID STEP OBJECT ===",
     JSON.stringify(CONCRETE_STEP_EXAMPLE, null, 2),
     "",
-    `Continue from step ${input.nextStepNumber} and emit newline-delimited JSON SceneStep objects for the remaining missing components needed to finish the build.`,
+    directiveLine,
+    "Every step after step 1 MUST add at least one new part in 'parts' (do NOT emit parts: [] after step 1). Introduce parts in the step where they are assembled, not all in step 1.",
     "All dimensions and positions must remain in MILLIMETERS.",
     "Do not wrap lines in markdown code blocks."
   );
@@ -701,9 +714,22 @@ export async function generateScene(
   const initialPrompt = buildPrompt(request, schema, primitiveTable, paletteNames);
   let initialMaxTokens = DEFAULT_INITIAL_MAX_TOKENS;
 
+  const recordValidStep = (step: SceneStep, replaceStepNumbers?: Set<number>): void => {
+    const existingIdx = validSteps.findIndex((s) => s.stepNumber === step.stepNumber);
+    if (existingIdx >= 0 && replaceStepNumbers?.has(step.stepNumber)) {
+      validSteps[existingIdx] = step;
+      replaceStepNumbers.delete(step.stepNumber);
+    } else {
+      validSteps.push(step);
+    }
+    completedStepNumbers.add(step.stepNumber);
+    options.onStep?.(step, "valid");
+  };
+
   const consumeStream = async (
     promptText: string,
-    maxTokensForStream: number
+    maxTokensForStream: number,
+    replaceStepNumbers?: Set<number>
   ): Promise<
     | { status: "ok" }
     | { status: "incomplete_stream"; reason: string }
@@ -715,10 +741,15 @@ export async function generateScene(
       });
 
       for await (const item of parseStreamedSteps(stream)) {
+        const isReplacement =
+          item.step &&
+          typeof item.step.stepNumber === "number" &&
+          Boolean(replaceStepNumbers?.has(item.step.stepNumber));
         if (
           item.step &&
           typeof item.step.stepNumber === "number" &&
-          completedStepNumbers.has(item.step.stepNumber)
+          completedStepNumbers.has(item.step.stepNumber) &&
+          !isReplacement
         ) {
           continue;
         }
@@ -741,11 +772,17 @@ export async function generateScene(
             primitiveTable: validationBounds,
             unitLabel: "cm",
           });
+          if (
+            isReplacement &&
+            (!Array.isArray(stepToValidate.parts) || stepToValidate.parts.length === 0)
+          ) {
+            validationErrors.push(
+              `Step ${stepToValidate.stepNumber} must add at least one part (parts cannot be empty after step 1).`
+            );
+          }
           if (validationErrors.length === 0) {
             isValid = true;
-            validSteps.push(stepToValidate);
-            completedStepNumbers.add(stepToValidate.stepNumber);
-            options.onStep?.(stepToValidate, "valid");
+            recordValidStep(stepToValidate, replaceStepNumbers);
           }
         }
 
@@ -856,11 +893,17 @@ export async function generateScene(
                 primitiveTable: validationBounds,
                 unitLabel: "cm",
               });
+              if (
+                isReplacement &&
+                (!Array.isArray(retriedStep.parts) || retriedStep.parts.length === 0)
+              ) {
+                validationErrors.push(
+                  `Step ${retriedStep.stepNumber} must add at least one part (parts cannot be empty after step 1).`
+                );
+              }
               if (validationErrors.length === 0) {
                 resolved = true;
-                validSteps.push(retriedStep);
-                completedStepNumbers.add(retriedStep.stepNumber);
-                options.onStep?.(retriedStep, "valid");
+                recordValidStep(retriedStep, replaceStepNumbers);
                 break;
               } else {
                 options.onStep?.(retriedStep, "invalid", validationErrors);
@@ -928,20 +971,26 @@ export async function generateScene(
     options.onRetry?.(nextStepNum, streamAttempt + 1, [outcome.reason], initialPrompt);
   }
 
-  // Retry missing steps if Step 1's plan or structural enclosure check reports missing components
+  // Retry missing or empty assembly steps if completeness checks report issues
   for (let contAttempt = 1; contAttempt <= maxRetries && validSteps.length > 0; contAttempt++) {
     const completenessErrors = checkSceneCompleteness({ steps: validSteps });
     if (completenessErrors.length === 0) {
       break;
     }
 
-    const nextStepNum = validSteps.length + 1;
+    const emptyStepNumbers = validSteps
+      .slice(1)
+      .filter((s) => !Array.isArray(s.parts) || s.parts.length === 0)
+      .map((s) => s.stepNumber);
+    const nextStepNum =
+      emptyStepNumbers.length > 0 ? emptyStepNumbers[0] : validSteps.length + 1;
     const continuationPrompt = buildContinuationPrompt({
       originalRequest: request,
       nextStepNumber: nextStepNum,
       missingErrors: completenessErrors,
       previousSteps: validSteps,
       schema,
+      emptyStepNumbers,
     });
 
     retriesLogged.push({
@@ -952,7 +1001,13 @@ export async function generateScene(
     });
     options.onRetry?.(nextStepNum, contAttempt, completenessErrors, continuationPrompt);
 
-    const contOutcome = await consumeStream(continuationPrompt, initialMaxTokens);
+    const replaceStepSet =
+      emptyStepNumbers.length > 0 ? new Set<number>(emptyStepNumbers) : undefined;
+    const contOutcome = await consumeStream(
+      continuationPrompt,
+      initialMaxTokens,
+      replaceStepSet
+    );
     if (contOutcome.status === "failed") {
       return contOutcome.result;
     }

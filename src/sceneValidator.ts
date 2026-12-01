@@ -1021,6 +1021,20 @@ export function checkSceneCompleteness(scene: { steps: SceneStep[] }): string[] 
     return errors;
   }
 
+  // Every step after step 1 must introduce at least one part
+  if (scene.steps.length >= 2) {
+    for (let i = 1; i < scene.steps.length; i++) {
+      const step = scene.steps[i];
+      if (!step || !Array.isArray(step.parts) || step.parts.length === 0) {
+        const stepNum =
+          step && isFiniteNumber(step.stepNumber) ? step.stepNumber : i + 1;
+        errors.push(
+          `Incomplete build: step ${stepNum} has empty parts (parts: []). Each step after step 1 must add at least one part.`
+        );
+      }
+    }
+  }
+
   const allParts: ScenePart[] = [];
   for (const step of scene.steps) {
     if (step && Array.isArray(step.parts)) {

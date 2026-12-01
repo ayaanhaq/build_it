@@ -272,7 +272,15 @@ export default function App() {
           setGeneratedScenes((prev) => ({ ...prev, [sessionId]: emptyScene }));
         },
         onStep: (step, count) => {
-          const nextSteps = [...streamingStepsRef.current, step];
+          const existingIdx = streamingStepsRef.current.findIndex(
+            (s) => s.stepNumber === step.stepNumber
+          );
+          const nextSteps =
+            existingIdx >= 0
+              ? streamingStepsRef.current.map((s, idx) =>
+                  idx === existingIdx ? step : s
+                )
+              : [...streamingStepsRef.current, step];
           streamingStepsRef.current = nextSteps;
           setGenerationStepCount(count);
           setStreamedSteps(nextSteps);
