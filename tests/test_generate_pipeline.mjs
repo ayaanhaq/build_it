@@ -99,10 +99,17 @@ async function runTests() {
     /do NOT put all parts in step 1/i.test(prompt) &&
     prompt.includes('parts: []') &&
     prompt.includes('Example progressive assembly');
+  const dimSectionOnly = prompt.slice(
+    prompt.indexOf('=== DIMENSION BOUNDS'),
+    prompt.indexOf('=== ALLOWED PALETTE')
+  );
   const staysMillimeters =
     prompt.includes('MILLIMETERS') &&
-    !/centimeters?/i.test(prompt) &&
-    !/\bcm\b/i.test(prompt);
+    !/centimeters?/i.test(dimSectionOnly) &&
+    !/\bcm\b/i.test(dimSectionOnly) &&
+    prompt.includes('"attach"') &&
+    prompt.includes('base_box') &&
+    prompt.includes('leg_1');
   const containsPalettes = ['tan', 'ink', 'sun', 'brown'].every((c) => prompt.includes(c));
 
   testResults.buildPrompt = {
@@ -401,7 +408,7 @@ async function runTests() {
         name: 'Shelf Board',
         primitive: 'box',
         dimensions: { width: 800, height: 25, depth: 300 },
-        position: { x: 0, y: 400, z: 0 },
+        attach: { to: 'part_1_box', face: 'top', offset: [0, 0] },
         rotation: { x: 0, y: 0, z: 0 },
         color: 'tan',
         material: 'oak',
@@ -941,7 +948,7 @@ async function runTests() {
           name: 'Wood Screw',
           primitive: 'cylinder',
           dimensions: { radius: 2, height: 30, radialSegments: 16 },
-          position: { x: 0, y: 50, z: 0 },
+          attach: { to: 'side_180', face: 'right', offset: [0, 0] },
           rotation: { x: 0, y: 0, z: 0 },
           color: 'grey',
           material: 'steel',

@@ -128,6 +128,21 @@ export type ScenePartDimensions =
   | Record<string, number | [number, number][] | undefined>;
 
 /**
+ * Valid target attachment face names in world coordinates.
+ */
+export type AttachFace = "top" | "bottom" | "left" | "right" | "front" | "back";
+
+/**
+ * Attachment relationship placing one of this part's faces flush against
+ * an earlier target part's face, with an optional [u, v] plane offset in cm.
+ */
+export interface PartAttachment {
+  to: string;
+  face: AttachFace;
+  offset?: [number, number];
+}
+
+/**
  * A discrete component part within a 3D scene step.
  */
 export interface ScenePart {
@@ -135,7 +150,8 @@ export interface ScenePart {
   name?: string;
   primitive: ScenePrimitiveType;
   dimensions: ScenePartDimensions;
-  position: Vector3D;
+  position?: Vector3D;
+  attach?: PartAttachment;
   rotation: Vector3D;
   color: RealToneColor;
   material: string;

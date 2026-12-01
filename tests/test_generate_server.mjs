@@ -26,7 +26,9 @@ function makeStepJson(num, titleOverride) {
         name: `Server Part ${num}`,
         primitive: "box",
         dimensions: { width: 400, height: 25, depth: 300 },
-        position: { x: 0, y: num * 100, z: 0 },
+        ...(num === 1
+          ? { position: { x: 0, y: 12.5, z: 0 } }
+          : { attach: { to: `srv_part_${num - 1}`, face: "top", offset: [0, 0] } }),
         rotation: { x: 0, y: 0, z: 0 },
         color: "tan",
         material: "oak",

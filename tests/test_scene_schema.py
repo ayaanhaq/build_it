@@ -116,13 +116,30 @@ class SceneSchemaSyncTests(unittest.TestCase):
             "dimensions",
             "id",
             "material",
-            "position",
             "primitive",
             "qty",
             "rotation",
             "step",
         ]
         self.assertEqual(schema_required, sorted(expected))
+        self.assertEqual(
+            part_def.get("anyOf"),
+            [{"required": ["position"]}, {"required": ["attach"]}],
+        )
+
+    def test_attach_definitions_sync(self):
+        ts_faces = extract_ts_union_literals(self.ts_content, "AttachFace")
+        schema_faces = sorted(self.schema["definitions"]["AttachFace"]["enum"])
+        self.assertEqual(schema_faces, ts_faces)
+        self.assertEqual(
+            schema_faces, ["back", "bottom", "front", "left", "right", "top"]
+        )
+        attach_def = self.schema["definitions"]["PartAttachment"]
+        self.assertEqual(sorted(attach_def.get("required", [])), ["face", "to"])
+        self.assertEqual(
+            sorted(extract_ts_interface_required_fields(self.ts_content, "PartAttachment")),
+            ["face", "to"],
+        )
 
     def test_vector3d_required_fields_sync(self):
         ts_required = extract_ts_interface_required_fields(self.ts_content, "Vector3D")
@@ -182,7 +199,27 @@ class SceneSchemaSyncTests(unittest.TestCase):
                                 "material": "oak",
                                 "step": 1,
                                 "qty": 1,
-                            }
+                            },
+                            {
+                                "id": "seat_panel",
+                                "name": "Seat Panel",
+                                "primitive": "box",
+                                "dimensions": {
+                                    "width": 300.0,
+                                    "height": 30.0,
+                                    "depth": 300.0,
+                                },
+                                "attach": {
+                                    "to": "leg_front_left",
+                                    "face": "top",
+                                    "offset": [12.0, 12.0],
+                                },
+                                "rotation": {"x": 0.0, "y": 0.0, "z": 0.0},
+                                "color": "tan",
+                                "material": "oak",
+                                "step": 1,
+                                "qty": 1,
+                            },
                         ],
                     }
                 ],

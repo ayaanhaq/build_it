@@ -137,12 +137,27 @@ export function buildPrompt(
     "=== ALLOWED PALETTE COLORS ===",
     palettesStr,
     "",
+    "=== PLACEMENT RULES (ATTACH BY FACE) ===",
+    "Do NOT guess or invent absolute {x, y, z} coordinates for non-base parts.",
+    "Only the initial anchor/base part(s) in step 1 may use absolute 'position' ({x, y, z} in MILLIMETERS, with base feet/bottom resting on floor y = 0).",
+    "For EVERY part added after the base set, specify 'attach' instead of 'position', describing which earlier part and face it touches:",
+    '  "attach": { "to": "<earlier part id>", "face": "top|bottom|left|right|front|back", "offset": [u, v] }',
+    "- 'face' is the face of target '<earlier part id>' that this part sits on; the solver places this part's opposing face flush against it (top=+Y, bottom=-Y, left=-X, right=+X, front=+Z, back=-Z).",
+    "- Optional 'offset': [u, v] in cm shifts along that face's plane from its face center ([x, z] for top/bottom, [x, y] for front/back, [z, y] for left/right). Omit or use [0, 0] ONLY when both centers align.",
+    "- Centering rule: because [u, v] is relative to the TARGET face center, when attaching a wide spanning part (e.g. a top slab, lid, rear board, or seat) onto a narrow edge, wall, or corner leg, set 'offset' inward toward the assembly center (or attach onto an already-centered base panel) so it does not overhang one side.",
+    "- Flush floor rule: when attaching a tall side wall to the side/front/back face of a thin floor base slab, set vertical offset v = +(wall_height - base_thickness)/2 (in cm) so both bottoms rest flush on y = 0.",
+    "- Keep step 1 minimal (only the base foundation such as a bottom slab, legs, or uprights) and add remaining structural parts step-by-step using 'attach'.",
+    "Example 1 (two boxes):",
+    '  Step 1 base_box: {"id":"base_box","primitive":"box","dimensions":{"width":100,"height":100,"depth":100},"position":{"x":0,"y":50,"z":0},"rotation":{"x":0,"y":0,"z":0},"color":"tan","material":"oak","step":1,"qty":1}',
+    '  Step 2 top_box (attached): {"id":"top_box","primitive":"box","dimensions":{"width":60,"height":40,"depth":60},"attach":{"to":"base_box","face":"top","offset":[0,0]},"rotation":{"x":0,"y":0,"z":0},"color":"brown","material":"oak","step":2,"qty":1}',
+    "",
     "=== OUTPUT FORMAT ===",
     "Output each step as a single newline-delimited JSON line conforming to the SceneStep schema.",
+    "Dimensions (and step 1 base positions / cameraPreset.distance) must be in MILLIMETERS; optional attach.offset [u, v] is in cm.",
     "In step 1's description, name all major structural part groups that the complete assembly will include (e.g., side panels, top panel, bottom panel, shelves, back panel, legs, rails, or drawers as appropriate).",
     "Introduce parts progressively in the step where they are assembled—do NOT put all parts in step 1. Step 1 may introduce only the base parts.",
     "Every step after step 1 MUST add at least one new part in 'parts' (do NOT emit parts: [] after step 1; scenes with empty assembly steps are rejected).",
-    "Example progressive assembly (stool): step 1 introduces only the base legs (parts: [leg_1, leg_2, leg_3, leg_4]); step 2 attaches the seat onto the legs (parts: [seat]).",
+    "Example progressive assembly (stool): step 1 introduces the base legs (parts: [leg_1, leg_2, leg_3, leg_4] with floor positions); step 2 attaches seat onto leg_1 using attach: {\"to\":\"leg_1\",\"face\":\"top\",\"offset\":[12,12]} (parts: [seat]).",
     "Emit sequential steps covering every planned part group and closing any enclosure panels before ending the stream.",
     "Do not wrap lines in markdown code blocks.",
   ].join("\n");
@@ -514,16 +529,16 @@ export interface RetryPromptInput {
 
 const CONCRETE_STEP_EXAMPLE = {
   stepNumber: 2,
-  title: "Attach Bottom Panel",
-  description: "Fasten the bottom panel between the left and right side panels.",
-  cameraPreset: { distance: 2000, phi: 1.0, theta: 0.6 },
+  title: "Attach Top Block",
+  description: "Mount the upper block flush on the top face of the base block.",
+  cameraPreset: { distance: 600, phi: 1.0, theta: 0.6 },
   parts: [
     {
-      id: "bottom_panel",
-      name: "Bottom Panel",
+      id: "top_block",
+      name: "Top Block",
       primitive: "box",
-      dimensions: { width: 800, height: 20, depth: 300 },
-      position: { x: 0, y: 10, z: 0 },
+      dimensions: { width: 60, height: 40, depth: 60 },
+      attach: { to: "base_block", face: "top", offset: [0, 0] },
       rotation: { x: 0, y: 0, z: 0 },
       color: "tan",
       material: "oak",
@@ -533,12 +548,28 @@ const CONCRETE_STEP_EXAMPLE = {
   ],
 };
 
+function summarizePlacementFailures(errors: readonly string[]): string[] {
+  const summaries: string[] = [];
+  for (const err of errors) {
+    const match = err.match(
+      /^Part '([^']+)' attachment failed \(target '([^']+)', face '([^']+)'\): (.+?)\.?$/
+    );
+    if (match) {
+      summaries.push(
+        `  - Part ID: ${match[1]} | Target ID: ${match[2]} | Requested Face: ${match[3]} | Reason: ${match[4]}`
+      );
+    }
+  }
+  return summaries;
+}
+
 /**
  * Builds a targeted retry prompt restating exact step number, title, already-used part IDs,
  * schema definition, concrete example, and exact validator error messages.
  */
 export function buildRetryPrompt(input: RetryPromptInput): string {
   const errorsFormatted = input.errors.map((e) => `  - ${e}`).join("\n");
+  const placementSummaries = summarizePlacementFailures(input.errors);
   const invalidJson = input.invalidStep
     ? JSON.stringify(input.invalidStep, null, 2)
     : "(Unparseable JSON)";
@@ -567,11 +598,14 @@ export function buildRetryPrompt(input: RetryPromptInput): string {
   const lines = [
     `step ${input.stepNumber} failed validation with the following errors:`,
     errorsFormatted,
+    ...(placementSummaries.length > 0
+      ? ["", "Placement / Fit Check Failures:", ...placementSummaries]
+      : []),
     "",
     `Original Request: ${input.originalRequest}`,
     `Required stepNumber: ${input.stepNumber}`,
     `Required step title: ${resolvedTitle}`,
-    `Part IDs already used in earlier steps (do NOT reuse these): ${usedIdsText}`,
+    `Part IDs already used in earlier steps (available as attach targets; do NOT reuse these IDs for new parts): ${usedIdsText}`,
     "",
     "Invalid step input received:",
     invalidJson,
@@ -586,7 +620,8 @@ export function buildRetryPrompt(input: RetryPromptInput): string {
     "=== EXAMPLE VALID STEP OBJECT ===",
     JSON.stringify(CONCRETE_STEP_EXAMPLE, null, 2),
     "",
-    "Ensure the object includes stepNumber, title, and a non-empty parts array where every part includes id, primitive, dimensions, position, rotation, color, material, step, and qty.",
+    "For every non-base part, describe its face relationship using 'attach' ({ \"to\": \"<earlier part id>\", \"face\": \"top|bottom|left|right|front|back\", \"offset\": [u, v] }) instead of supplying absolute {x, y, z} position values.",
+    "Ensure the object includes stepNumber, title, and a non-empty parts array where every part includes id, primitive, dimensions, rotation, color, material, step, qty, and either attach (preferred) or position (step 1 base parts only).",
     `Return one complete JSON step object for step ${input.stepNumber}, nothing else.`
   );
 
@@ -652,7 +687,7 @@ export function buildContinuationPrompt(input: ContinuationPromptInput): string 
     "",
     directiveLine,
     "Every step after step 1 MUST add at least one new part in 'parts' (do NOT emit parts: [] after step 1). Introduce parts in the step where they are assembled, not all in step 1.",
-    "All dimensions and positions must remain in MILLIMETERS.",
+    "Use 'attach' ({ \"to\": \"<earlier part id>\", \"face\": \"top|bottom|left|right|front|back\", \"offset\": [u, v] }) for all parts after the base set; dimensions stay in MILLIMETERS and optional attach.offset is in cm.",
     "Do not wrap lines in markdown code blocks."
   );
 
@@ -706,10 +741,33 @@ export async function generateScene(
   const seenPartIds = new Set<string>();
   const completedStepNumbers = new Set<number>();
 
-  // Model input is in millimeters (matching the schema and prompt);
-  // divide once by MM_PER_VIEWER_UNIT (10) and clamp cameraPreset.distance using cumulative visible steps.
+  const getPriorStepsFor = (stepObj: SceneStep | undefined): SceneStep[] => {
+    const stepNum =
+      stepObj && typeof stepObj.stepNumber === "number" && Number.isFinite(stepObj.stepNumber)
+        ? stepObj.stepNumber
+        : validSteps.length + 1;
+    return validSteps.filter((s) => s.stepNumber < stepNum);
+  };
+
+  const getStepValidationContext = (stepObj: SceneStep) => {
+    const priorSteps = getPriorStepsFor(stepObj);
+    const priorParts = priorSteps.flatMap((s) =>
+      Array.isArray(s.parts) ? s.parts : []
+    );
+    return {
+      seenPartIds,
+      priorParts,
+      isBaseStep: priorParts.length === 0,
+      primitiveTable: validationBounds,
+      unitLabel: "cm",
+    };
+  };
+
+  // Model input dimensions (and optional step-1 base positions) are in millimeters;
+  // divide once by MM_PER_VIEWER_UNIT (10), solve any `attach` faces into viewer positions,
+  // and clamp cameraPreset.distance against cumulative visible steps.
   const normalizeParsedStep = (rawStep: SceneStep): SceneStep =>
-    normalizeStepToViewerUnits(rawStep, validSteps);
+    normalizeStepToViewerUnits(rawStep, getPriorStepsFor(rawStep));
 
   const initialPrompt = buildPrompt(request, schema, primitiveTable, paletteNames);
   let initialMaxTokens = DEFAULT_INITIAL_MAX_TOKENS;
@@ -767,11 +825,10 @@ export async function generateScene(
         if (item.error) {
           validationErrors = [item.error];
         } else if (stepToValidate) {
-          validationErrors = validateStep(stepToValidate, {
-            seenPartIds,
-            primitiveTable: validationBounds,
-            unitLabel: "cm",
-          });
+          validationErrors = validateStep(
+            stepToValidate,
+            getStepValidationContext(stepToValidate)
+          );
           if (
             isReplacement &&
             (!Array.isArray(stepToValidate.parts) || stepToValidate.parts.length === 0)
@@ -888,11 +945,10 @@ export async function generateScene(
                 options.onStep?.(retriedStep, "invalid", validationErrors);
                 continue;
               }
-              validationErrors = validateStep(retriedStep, {
-                seenPartIds,
-                primitiveTable: validationBounds,
-                unitLabel: "cm",
-              });
+              validationErrors = validateStep(
+                retriedStep,
+                getStepValidationContext(retriedStep)
+              );
               if (
                 isReplacement &&
                 (!Array.isArray(retriedStep.parts) || retriedStep.parts.length === 0)

@@ -1,5 +1,6 @@
 import * as THREE from "three";
 import { DESK_BUILD_STEPS } from "./deskData.ts";
+import { solveSceneAttachments } from "./placement.ts";
 import { PRIMITIVE_BOUNDS } from "./sceneValidator.ts";
 import type {
   Scene,
@@ -215,6 +216,18 @@ export function getMaterialParams(materialName: string = ""): { roughness: numbe
   return { roughness: 0.35, metalness: 0.05 };
 }
 
+function applyPartTransform(mesh: THREE.Mesh, part?: ScenePart): void {
+  if (!part) return;
+  if (part.position) {
+    mesh.position.set(part.position.x, part.position.y, part.position.z);
+  }
+  mesh.rotation.set(
+    THREE.MathUtils.degToRad(part.rotation.x),
+    THREE.MathUtils.degToRad(part.rotation.y),
+    THREE.MathUtils.degToRad(part.rotation.z)
+  );
+}
+
 /**
  * Dedicated builder for box primitives.
  * Enforces dimensions against canonical PRIMITIVE_BOUNDS.
@@ -241,14 +254,7 @@ export function buildBox(
   }
 
   const mesh = new THREE.Mesh(geometry, material);
-  if (part) {
-    mesh.position.set(part.position.x, part.position.y, part.position.z);
-    mesh.rotation.set(
-      THREE.MathUtils.degToRad(part.rotation.x),
-      THREE.MathUtils.degToRad(part.rotation.y),
-      THREE.MathUtils.degToRad(part.rotation.z)
-    );
-  }
+  applyPartTransform(mesh, part);
   mesh.castShadow = true;
   mesh.receiveShadow = true;
   return mesh;
@@ -282,14 +288,7 @@ export function buildCylinder(
   }
 
   const mesh = new THREE.Mesh(geometry, material);
-  if (part) {
-    mesh.position.set(part.position.x, part.position.y, part.position.z);
-    mesh.rotation.set(
-      THREE.MathUtils.degToRad(part.rotation.x),
-      THREE.MathUtils.degToRad(part.rotation.y),
-      THREE.MathUtils.degToRad(part.rotation.z)
-    );
-  }
+  applyPartTransform(mesh, part);
   mesh.castShadow = true;
   mesh.receiveShadow = true;
   return mesh;
@@ -321,14 +320,7 @@ export function buildLathe(
   }
 
   const mesh = new THREE.Mesh(geometry, material);
-  if (part) {
-    mesh.position.set(part.position.x, part.position.y, part.position.z);
-    mesh.rotation.set(
-      THREE.MathUtils.degToRad(part.rotation.x),
-      THREE.MathUtils.degToRad(part.rotation.y),
-      THREE.MathUtils.degToRad(part.rotation.z)
-    );
-  }
+  applyPartTransform(mesh, part);
   mesh.castShadow = true;
   mesh.receiveShadow = true;
   return mesh;
@@ -362,14 +354,7 @@ export function buildBevel(
   }
 
   const mesh = new THREE.Mesh(geometry, material);
-  if (part) {
-    mesh.position.set(part.position.x, part.position.y, part.position.z);
-    mesh.rotation.set(
-      THREE.MathUtils.degToRad(part.rotation.x),
-      THREE.MathUtils.degToRad(part.rotation.y),
-      THREE.MathUtils.degToRad(part.rotation.z)
-    );
-  }
+  applyPartTransform(mesh, part);
   mesh.castShadow = true;
   mesh.receiveShadow = true;
   return mesh;
@@ -403,14 +388,7 @@ export function buildSpring(
   }
 
   const mesh = new THREE.Mesh(geometry, material);
-  if (part) {
-    mesh.position.set(part.position.x, part.position.y, part.position.z);
-    mesh.rotation.set(
-      THREE.MathUtils.degToRad(part.rotation.x),
-      THREE.MathUtils.degToRad(part.rotation.y),
-      THREE.MathUtils.degToRad(part.rotation.z)
-    );
-  }
+  applyPartTransform(mesh, part);
   mesh.castShadow = true;
   mesh.receiveShadow = true;
   return mesh;
@@ -441,14 +419,7 @@ export function buildExtrude(
   }
 
   const mesh = new THREE.Mesh(geometry, material);
-  if (part) {
-    mesh.position.set(part.position.x, part.position.y, part.position.z);
-    mesh.rotation.set(
-      THREE.MathUtils.degToRad(part.rotation.x),
-      THREE.MathUtils.degToRad(part.rotation.y),
-      THREE.MathUtils.degToRad(part.rotation.z)
-    );
-  }
+  applyPartTransform(mesh, part);
   mesh.castShadow = true;
   mesh.receiveShadow = true;
   return mesh;
@@ -623,7 +594,8 @@ export function buildSceneModel(
   registerMesh?: (mesh: THREE.Mesh, name: string, group: THREE.Group) => void
 ): SceneModelResult {
   const model = createEmptySceneModel();
-  for (const step of scene.steps) {
+  const { scene: resolvedScene } = solveSceneAttachments(scene);
+  for (const step of resolvedScene.steps) {
     appendStep(step, model, registerMesh);
   }
   return model;
