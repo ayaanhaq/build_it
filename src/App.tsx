@@ -137,272 +137,199 @@ export default function App() {
       timestamp: "Just now",
     };
 
-    if (isStreamingGenerationEnabled()) {
-      const sessionId = activeSessionId || "session-" + Date.now();
-      const sessionTitle = text.slice(0, 40) || "Generated 3D Build";
-      const statusMsgId = "bot-" + Date.now();
-      const sceneName = "generated-" + Date.now();
+    const sessionId = activeSessionId || "session-" + Date.now();
+    const sessionTitle = text.slice(0, 40) || "Generated 3D Build";
+    const statusMsgId = "bot-" + Date.now();
+    const sceneName = "generated-" + Date.now();
 
-      const emptyScene: Scene = {
-        schemaVersion: 1,
-        name: sceneName,
-        title: sessionTitle,
-        description: `Streaming 3D generation for: "${text}"`,
-        steps: [],
-      };
+    const emptyScene: Scene = {
+      schemaVersion: 1,
+      name: sceneName,
+      title: sessionTitle,
+      description: `Streaming 3D generation for: "${text}"`,
+      steps: [],
+    };
 
-      const controller = new AbortController();
-      abortControllerRef.current = controller;
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
 
-      const updateAssistantMessage = (
-        msgText: string,
-        hasBuildDemo: boolean = true
-      ) => {
-        setSessions((prev) =>
-          prev.map((s) => {
-            if (s.id !== sessionId) return s;
-            const hasStatusMsg = s.messages.some((m) => m.id === statusMsgId);
-            if (hasStatusMsg) {
-              return {
-                ...s,
-                messages: s.messages.map((m) =>
-                  m.id === statusMsgId
-                    ? { ...m, text: msgText, hasBuildDemo }
-                    : m
-                ),
-              };
-            }
-            const botMsg: ChatMessage = {
-              id: statusMsgId,
-              sender: "assistant",
-              text: msgText,
-              timestamp: "Just now",
-              hasBuildDemo,
-            };
+    const updateAssistantMessage = (
+      msgText: string,
+      hasBuildDemo: boolean = true
+    ) => {
+      setSessions((prev) =>
+        prev.map((s) => {
+          if (s.id !== sessionId) return s;
+          const hasStatusMsg = s.messages.some((m) => m.id === statusMsgId);
+          if (hasStatusMsg) {
             return {
               ...s,
-              messages: [...s.messages, botMsg],
+              messages: s.messages.map((m) =>
+                m.id === statusMsgId
+                  ? { ...m, text: msgText, hasBuildDemo }
+                  : m
+              ),
             };
-          })
-        );
-      };
-
-      const mountStreamingMessage = () => {
-        const streamingBotMsg: ChatMessage = {
-          id: statusMsgId,
-          sender: "assistant",
-          text: `Generating 3D assembly instructions for "${text}"...`,
-          timestamp: "Just now",
-          hasBuildDemo: true,
-        };
-
-        if (!activeSessionId) {
-          const newSession: ChatSession = {
-            id: sessionId,
-            title: sessionTitle,
-            preview: text,
-            timestamp: "Just now",
-            has3DViewer: true,
-            currentStep: 1,
-            messages: [userMsg, streamingBotMsg],
-          };
-          setSessions((prev) => [newSession, ...prev]);
-          setActiveSessionId(sessionId);
-        } else {
-          setSessions((prev) =>
-            prev.map((s) =>
-              s.id === sessionId
-                ? {
-                    ...s,
-                    has3DViewer: true,
-                    messages: [
-                      ...s.messages.map((m) =>
-                        m.hasBuildDemo ? { ...m, hasBuildDemo: false } : m
-                      ),
-                      userMsg,
-                      streamingBotMsg,
-                    ],
-                  }
-                : s
-            )
-          );
-        }
-      };
-
-      const startedFromNewChat = !activeSessionId;
-      if (startedFromNewChat) {
-        setGeneratedScenes((prev) => ({ ...prev, [sessionId]: emptyScene }));
-      }
-
-      mountStreamingMessage();
-
-      setIsGenerating(true);
-      setGenerationStatus("streaming");
-      setGenerationError(null);
-      setGenerationStepCount(0);
-      setSkipLoadSceneName(null);
-      streamingStepsRef.current = [];
-      pendingViewerStepsRef.current = [];
-      setStreamedSteps([]);
-
-      void streamGenerateScene(text, {
-        signal: controller.signal,
-        viewer: {
-          appendStep: (step, animateTransition) => {
-            if (viewerRef.current) {
-              return viewerRef.current.appendStep(step, animateTransition);
-            }
-            pendingViewerStepsRef.current.push(step);
-            return undefined;
-          },
-          loadScene: (s) => {
-            viewerRef.current?.loadScene(s);
-          },
-          setStep: (stepNum, animate) => {
-            viewerRef.current?.setStep(stepNum, animate);
-          },
-        },
-        onOpen: () => {
-          // Only reset when replacing an existing fixed scene (e.g. default desk);
-          // new-chat sessions already start empty.
-          if (!startedFromNewChat && viewerRef.current) {
-            viewerRef.current.loadScene(emptyScene);
           }
-          setSkipLoadSceneName(sceneName);
-          setGeneratedScenes((prev) => ({ ...prev, [sessionId]: emptyScene }));
+          const botMsg: ChatMessage = {
+            id: statusMsgId,
+            sender: "assistant",
+            text: msgText,
+            timestamp: "Just now",
+            hasBuildDemo,
+          };
+          return {
+            ...s,
+            messages: [...s.messages, botMsg],
+          };
+        })
+      );
+    };
+
+    const mountStreamingMessage = () => {
+      const streamingBotMsg: ChatMessage = {
+        id: statusMsgId,
+        sender: "assistant",
+        text: `Generating 3D assembly instructions for "${text}"...`,
+        timestamp: "Just now",
+        hasBuildDemo: true,
+      };
+
+      if (!activeSessionId) {
+        const newSession: ChatSession = {
+          id: sessionId,
+          title: sessionTitle,
+          preview: text,
+          timestamp: "Just now",
+          has3DViewer: true,
+          currentStep: 1,
+          messages: [userMsg, streamingBotMsg],
+        };
+        setSessions((prev) => [newSession, ...prev]);
+        setActiveSessionId(sessionId);
+      } else {
+        setSessions((prev) =>
+          prev.map((s) =>
+            s.id === sessionId
+              ? {
+                  ...s,
+                  has3DViewer: true,
+                  messages: [
+                    ...s.messages.map((m) =>
+                      m.hasBuildDemo ? { ...m, hasBuildDemo: false } : m
+                    ),
+                    userMsg,
+                    streamingBotMsg,
+                  ],
+                }
+              : s
+          )
+        );
+      }
+    };
+
+    const startedFromNewChat = !activeSessionId;
+    if (startedFromNewChat) {
+      setGeneratedScenes((prev) => ({ ...prev, [sessionId]: emptyScene }));
+    }
+
+    mountStreamingMessage();
+
+    setIsGenerating(true);
+    setGenerationStatus("streaming");
+    setGenerationError(null);
+    setGenerationStepCount(0);
+    setSkipLoadSceneName(null);
+    streamingStepsRef.current = [];
+    pendingViewerStepsRef.current = [];
+    setStreamedSteps([]);
+
+    void streamGenerateScene(text, {
+      signal: controller.signal,
+      viewer: {
+        appendStep: (step, animateTransition) => {
+          if (viewerRef.current) {
+            return viewerRef.current.appendStep(step, animateTransition);
+          }
+          pendingViewerStepsRef.current.push(step);
+          return undefined;
         },
-        onStep: (step, count) => {
-          const existingIdx = streamingStepsRef.current.findIndex(
-            (s) => s.stepNumber === step.stepNumber
-          );
-          const nextSteps =
-            existingIdx >= 0
-              ? streamingStepsRef.current.map((s, idx) =>
-                  idx === existingIdx ? step : s
-                )
-              : [...streamingStepsRef.current, step];
-          streamingStepsRef.current = nextSteps;
-          setGenerationStepCount(count);
-          setStreamedSteps(nextSteps);
-          setCurrentStep(step.stepNumber);
+        loadScene: (s) => {
+          viewerRef.current?.loadScene(s);
         },
-        onDone: ({ stepCount, steps }) => {
-          abortControllerRef.current = null;
-          setIsGenerating(false);
-          setGenerationStatus("complete");
+        setStep: (stepNum, animate) => {
+          viewerRef.current?.setStep(stepNum, animate);
+        },
+      },
+      onOpen: () => {
+        // Only reset when replacing an existing fixed scene (e.g. default desk);
+        // new-chat sessions already start empty.
+        if (!startedFromNewChat && viewerRef.current) {
+          viewerRef.current.loadScene(emptyScene);
+        }
+        setSkipLoadSceneName(sceneName);
+        setGeneratedScenes((prev) => ({ ...prev, [sessionId]: emptyScene }));
+      },
+      onStep: (step, count) => {
+        const existingIdx = streamingStepsRef.current.findIndex(
+          (s) => s.stepNumber === step.stepNumber
+        );
+        const nextSteps =
+          existingIdx >= 0
+            ? streamingStepsRef.current.map((s, idx) =>
+                idx === existingIdx ? step : s
+              )
+            : [...streamingStepsRef.current, step];
+        streamingStepsRef.current = nextSteps;
+        setGenerationStepCount(count);
+        setStreamedSteps(nextSteps);
+        setCurrentStep(step.stepNumber);
+      },
+      onDone: ({ stepCount, steps }) => {
+        abortControllerRef.current = null;
+        setIsGenerating(false);
+        setGenerationStatus("complete");
+        setSkipLoadSceneName(sceneName);
+        setGeneratedScenes((prev) => ({
+          ...prev,
+          [sessionId]: { ...emptyScene, steps: [...steps] },
+        }));
+        updateAssistantMessage(
+          `Successfully generated 3D assembly instructions for "${text}" (${stepCount} steps completed).`
+        );
+      },
+      onCancel: ({ stepCount, steps }) => {
+        abortControllerRef.current = null;
+        setIsGenerating(false);
+        setGenerationStatus("cancelled");
+        if (steps.length > 0) {
           setSkipLoadSceneName(sceneName);
           setGeneratedScenes((prev) => ({
             ...prev,
             [sessionId]: { ...emptyScene, steps: [...steps] },
           }));
-          updateAssistantMessage(
-            `Successfully generated 3D assembly instructions for "${text}" (${stepCount} steps completed).`
-          );
-        },
-        onCancel: ({ stepCount, steps }) => {
-          abortControllerRef.current = null;
-          setIsGenerating(false);
-          setGenerationStatus("cancelled");
-          if (steps.length > 0) {
-            setSkipLoadSceneName(sceneName);
-            setGeneratedScenes((prev) => ({
-              ...prev,
-              [sessionId]: { ...emptyScene, steps: [...steps] },
-            }));
-          }
-          updateAssistantMessage(
-            `Generation cancelled (${stepCount} ${
-              stepCount === 1 ? "step" : "steps"
-            } rendered and preserved).`
-          );
-        },
-        onError: ({ message, steps }) => {
-          abortControllerRef.current = null;
-          setIsGenerating(false);
-          setGenerationStatus("error");
-          setGenerationError(message);
-          if (steps.length > 0) {
-            setSkipLoadSceneName(sceneName);
-            setGeneratedScenes((prev) => ({
-              ...prev,
-              [sessionId]: { ...emptyScene, steps: [...steps] },
-            }));
-          }
-          updateAssistantMessage(`Generation error: ${message}`);
-        },
-      });
-    } else {
-      // Feature flag OFF (default): keep existing keyword routing / build name lookup and desk fallback
-      const scene = getBuildScene(text);
-
-      if (!activeSessionId) {
-        // Create new session
-        const newSessionId = "session-" + Date.now();
-        const newSessionTitle = scene.title || "Modern Solid Oak Desk";
-
-        const newSession: ChatSession = {
-          id: newSessionId,
-          title: newSessionTitle,
-          preview: text,
-          timestamp: "Just now",
-          has3DViewer: true,
-          currentStep: 1,
-          messages: [userMsg],
-        };
-
-        setSessions((prev) => [newSession, ...prev]);
-        setActiveSessionId(newSessionId);
-
-        setTimeout(() => {
-          const botMsg: ChatMessage = {
-            id: "bot-" + Date.now(),
-            sender: "assistant",
-            text: `Here is your step-by-step 3D assembly manual for the ${newSessionTitle}. The parts required for your current step are displayed in the Parts Callout widget on the right. You can rotate, zoom, and inspect every component in 3D.`,
-            timestamp: "Just now",
-            hasBuildDemo: true,
-          };
-
-          setSessions((prev) =>
-            prev.map((s) =>
-              s.id === newSessionId
-                ? { ...s, messages: [...s.messages, botMsg] }
-                : s
-            )
-          );
-        }, 350);
-      } else {
-        // Append to active session
-        setSessions((prev) =>
-          prev.map((s) =>
-            s.id === activeSessionId
-              ? { ...s, messages: [...s.messages, userMsg] }
-              : s
-          )
+        }
+        updateAssistantMessage(
+          `Generation cancelled (${stepCount} ${
+            stepCount === 1 ? "step" : "steps"
+          } rendered and preserved).`
         );
-
-        setTimeout(() => {
-          const botMsg: ChatMessage = {
-            id: "bot-" + Date.now(),
-            sender: "assistant",
-            text: `Updated 3D instruction manual for the ${scene.title || "Modern Solid Oak Desk"}. You can navigate the steps and inspect parts on the right.`,
-            timestamp: "Just now",
-            hasBuildDemo: true,
-          };
-
-          setSessions((prev) =>
-            prev.map((s) =>
-              s.id === activeSessionId
-                ? {
-                    ...s,
-                    has3DViewer: true,
-                    messages: [...s.messages, botMsg],
-                  }
-                : s
-            )
-          );
-        }, 350);
-      }
-    }
+      },
+      onError: ({ message, steps }) => {
+        abortControllerRef.current = null;
+        setIsGenerating(false);
+        setGenerationStatus("error");
+        setGenerationError(message);
+        if (steps.length > 0) {
+          setSkipLoadSceneName(sceneName);
+          setGeneratedScenes((prev) => ({
+            ...prev,
+            [sessionId]: { ...emptyScene, steps: [...steps] },
+          }));
+        }
+        updateAssistantMessage(`Generation error: ${message}`);
+      },
+    });
   };
 
   const handleTriggerDemo = () => {

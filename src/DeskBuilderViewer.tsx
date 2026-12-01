@@ -5,6 +5,7 @@ import { LegoPartsCard } from "./LegoPartsCard";
 import type { Scene, SceneStep } from "./types";
 import { DESK_SCENE } from "./fixtures/desk.scene";
 import { sceneStepToBuildStep } from "./builds";
+import { isEditableKeyboardTarget } from "./keyboardUtils";
 import {
   ChevronLeft,
   ChevronRight,
@@ -39,6 +40,8 @@ interface DeskBuilderViewerProps {
   generationError?: string | null;
   onCancelGeneration?: () => void;
 }
+
+export { isEditableKeyboardTarget } from "./keyboardUtils";
 
 export const DeskBuilderViewer: React.FC<DeskBuilderViewerProps> = ({
   scene,
@@ -190,6 +193,9 @@ export const DeskBuilderViewer: React.FC<DeskBuilderViewerProps> = ({
   // Keyboard navigation
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (isEditableKeyboardTarget(e.target)) {
+        return;
+      }
       if (e.key === "ArrowRight") {
         handleNext();
       } else if (e.key === "ArrowLeft") {
@@ -198,7 +204,7 @@ export const DeskBuilderViewer: React.FC<DeskBuilderViewerProps> = ({
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [currentStep]);
+  }, [currentStep, totalSteps, externalOnStepChange]);
 
   return (
     <div className="relative w-full h-[600px] md:h-[680px] rounded-3xl overflow-hidden border border-white/15 bg-[#0a0a0c] shadow-2xl flex flex-col transition-all">
