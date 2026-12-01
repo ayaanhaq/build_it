@@ -81,6 +81,25 @@ function formatDimensions(
   if (primitive === "spring") {
     return `Ø${dim.radius * 2} × ${dim.height}${unitSuffix}`;
   }
+  if (primitive === "extrude" && Array.isArray(dim.profile) && dim.profile.length > 0) {
+    let minX = Infinity;
+    let maxX = -Infinity;
+    let minZ = Infinity;
+    let maxZ = -Infinity;
+    for (const pt of dim.profile) {
+      if (Array.isArray(pt) && pt.length >= 2 && Number.isFinite(pt[0]) && Number.isFinite(pt[1])) {
+        if (pt[0] < minX) minX = pt[0];
+        if (pt[0] > maxX) maxX = pt[0];
+        if (pt[1] < minZ) minZ = pt[1];
+        if (pt[1] > maxZ) maxZ = pt[1];
+      }
+    }
+    if (Number.isFinite(minX) && Number.isFinite(minZ)) {
+      const w = Math.round((maxX - minX) * 100) / 100;
+      const d = Math.round((maxZ - minZ) * 100) / 100;
+      return `${w} × ${dim.height} × ${d}${unitSuffix}`;
+    }
+  }
   return "N/A";
 }
 

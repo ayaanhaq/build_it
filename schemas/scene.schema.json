@@ -46,7 +46,7 @@
     },
     "ScenePrimitiveType": {
       "type": "string",
-      "enum": ["box", "cylinder", "lathe", "bevel", "spring"],
+      "enum": ["box", "cylinder", "lathe", "bevel", "spring", "extrude"],
       "description": "Supported procedural 3D geometric primitive."
     },
     "RealToneColor": {
@@ -126,6 +126,26 @@
         "height": { "type": "number", "minimum": 1.0, "maximum": 3000.0 },
         "coils": { "type": "integer", "minimum": 1, "maximum": 100 },
         "wireRadius": { "type": "number", "minimum": 0.1, "maximum": 100.0 }
+      },
+      "additionalProperties": false
+    },
+    "ExtrudeDimensions": {
+      "type": "object",
+      "required": ["profile", "height"],
+      "properties": {
+        "profile": {
+          "type": "array",
+          "description": "Closed 2D polygon in the XZ plane in millimeters relative to the part's position. Do not repeat the first point.",
+          "minItems": 3,
+          "maxItems": 64,
+          "items": {
+            "type": "array",
+            "minItems": 2,
+            "maxItems": 2,
+            "items": { "type": "number" }
+          }
+        },
+        "height": { "type": "number", "minimum": 0.1, "maximum": 5000.0 }
       },
       "additionalProperties": false
     },

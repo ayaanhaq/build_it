@@ -52,6 +52,11 @@ class ScenePrimitivesTests(unittest.TestCase):
         self.assertTrue(spring_data["minValid"], "Spring minimum valid dimensions failed to build")
         self.assertTrue(spring_data["maxValid"], "Spring maximum valid dimensions failed to build")
 
+    def test_extrude_builds_min_and_max_bounds(self):
+        extrude_data = self.data["minMaxBuilds"]["extrude"]
+        self.assertTrue(extrude_data["minValid"], "Extrude minimum valid dimensions failed to build")
+        self.assertTrue(extrude_data["maxValid"], "Extrude maximum valid dimensions failed to build")
+
     def test_out_of_bounds_dimensions_rejected_before_builder(self):
         for prim_name, validation in self.data["outOfBoundsValidation"].items():
             self.assertTrue(

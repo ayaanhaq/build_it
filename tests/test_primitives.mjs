@@ -105,6 +105,34 @@ try {
       outLow: { radius: 0.2, height: 20 },
       outHigh: { radius: 20, height: 4000.0 },
     },
+    {
+      type: 'extrude',
+      minDim: {
+        profile: [
+          [0, 0],
+          [PRIMITIVE_BOUNDS.extrude.width.min, 0],
+          [0, PRIMITIVE_BOUNDS.extrude.depth.min],
+        ],
+        height: PRIMITIVE_BOUNDS.extrude.height.min,
+      },
+      maxDim: {
+        profile: [
+          [0, 0],
+          [PRIMITIVE_BOUNDS.extrude.width.max, 0],
+          [PRIMITIVE_BOUNDS.extrude.width.max, PRIMITIVE_BOUNDS.extrude.depth.max],
+          [0, PRIMITIVE_BOUNDS.extrude.depth.max],
+        ],
+        height: PRIMITIVE_BOUNDS.extrude.height.max,
+      },
+      outLow: {
+        profile: [[0, 0], [60, 0], [60, 10], [10, 10], [10, 60], [0, 60]],
+        height: 0.05,
+      },
+      outHigh: {
+        profile: [[0, 0], [60, 0], [60, 10], [10, 10], [10, 60], [0, 60]],
+        height: 6000.0,
+      },
+    },
   ];
 
   for (const item of primitivesToTest) {

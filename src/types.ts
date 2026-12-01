@@ -43,7 +43,7 @@ export interface ChatSession {
 /**
  * Primitive geometry types supported by the 3D scene builder.
  */
-export type ScenePrimitiveType = "box" | "cylinder" | "lathe" | "bevel" | "spring";
+export type ScenePrimitiveType = "box" | "cylinder" | "lathe" | "bevel" | "spring" | "extrude";
 
 /**
  * 3D vector coordinate in millimeters or degrees.
@@ -113,13 +113,19 @@ export interface SpringDimensions {
   wireRadius?: number;
 }
 
+export interface ExtrudeDimensions {
+  profile: [number, number][];
+  height: number;
+}
+
 export type ScenePartDimensions =
   | BoxDimensions
   | CylinderDimensions
   | LatheDimensions
   | BevelDimensions
   | SpringDimensions
-  | Record<string, number | undefined>;
+  | ExtrudeDimensions
+  | Record<string, number | [number, number][] | undefined>;
 
 /**
  * A discrete component part within a 3D scene step.

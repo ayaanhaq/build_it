@@ -52,6 +52,11 @@ export const PRIMITIVE_BOUNDS: Record<ScenePrimitiveType, Record<string, Dimensi
     coils: { min: 1, max: 100 },
     wireRadius: { min: 0.1, max: 100.0 },
   },
+  extrude: {
+    height: { min: 0.1, max: 5000.0 },
+    width: { min: 0.1, max: 5000.0 },
+    depth: { min: 0.1, max: 5000.0 },
+  },
 };
 
 /**
@@ -60,6 +65,8 @@ export const PRIMITIVE_BOUNDS: Record<ScenePrimitiveType, Record<string, Dimensi
 export const MAX_PARTS_PER_SCENE = 500;
 export const MAX_VERTICES_PER_SCENE = 100000;
 export const MAX_VERTICES_PER_STEP = 50000;
+export const MIN_EXTRUDE_PROFILE_POINTS = 3;
+export const MAX_EXTRUDE_PROFILE_POINTS = 64;
 
 export const VALID_PRIMITIVES: readonly ScenePrimitiveType[] = [
   "box",
@@ -67,6 +74,7 @@ export const VALID_PRIMITIVES: readonly ScenePrimitiveType[] = [
   "lathe",
   "bevel",
   "spring",
+  "extrude",
 ];
 
 /**
@@ -96,9 +104,133 @@ export function estimatePartVertices(primitive: ScenePrimitiveType, dimensions: 
         : 5;
       return coils * 32 * 8; // Coils * radial subdivisions * tube rings
     }
+    case "extrude": {
+      const pts = Array.isArray(dimensions.profile) ? dimensions.profile.length : 4;
+      return pts * 6; // Top/bottom cap triangles + side quads
+    }
     default:
       return 0;
   }
+}
+
+function cross2D(
+  a: readonly [number, number],
+  b: readonly [number, number],
+  c: readonly [number, number]
+): number {
+  return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+}
+
+function pointOnSegment2D(
+  a: readonly [number, number],
+  b: readonly [number, number],
+  p: readonly [number, number],
+  eps: number = 1e-9
+): boolean {
+  return (
+    p[0] >= Math.min(a[0], b[0]) - eps &&
+    p[0] <= Math.max(a[0], b[0]) + eps &&
+    p[1] >= Math.min(a[1], b[1]) - eps &&
+    p[1] <= Math.max(a[1], b[1]) + eps
+  );
+}
+
+function segmentsIntersect2D(
+  a: readonly [number, number],
+  b: readonly [number, number],
+  c: readonly [number, number],
+  d: readonly [number, number]
+): boolean {
+  const eps = 1e-9;
+  if (
+    Math.max(a[0], b[0]) < Math.min(c[0], d[0]) - eps ||
+    Math.max(c[0], d[0]) < Math.min(a[0], b[0]) - eps ||
+    Math.max(a[1], b[1]) < Math.min(c[1], d[1]) - eps ||
+    Math.max(c[1], d[1]) < Math.min(a[1], b[1]) - eps
+  ) {
+    return false;
+  }
+
+  const lenAB = Math.hypot(b[0] - a[0], b[1] - a[1]);
+  const lenCD = Math.hypot(d[0] - c[0], d[1] - c[1]);
+  const tol = 1e-9 * Math.max(1, lenAB, lenCD);
+
+  const o1 = cross2D(a, b, c);
+  const o2 = cross2D(a, b, d);
+  const o3 = cross2D(c, d, a);
+  const o4 = cross2D(c, d, b);
+
+  if (
+    ((o1 > tol && o2 < -tol) || (o1 < -tol && o2 > tol)) &&
+    ((o3 > tol && o4 < -tol) || (o3 < -tol && o4 > tol))
+  ) {
+    return true;
+  }
+
+  if (Math.abs(o1) <= tol && pointOnSegment2D(a, b, c, eps)) return true;
+  if (Math.abs(o2) <= tol && pointOnSegment2D(a, b, d, eps)) return true;
+  if (Math.abs(o3) <= tol && pointOnSegment2D(c, d, a, eps)) return true;
+  if (Math.abs(o4) <= tol && pointOnSegment2D(c, d, b, eps)) return true;
+
+  return false;
+}
+
+/**
+ * Computes unsigned polygon area via the shoelace formula.
+ */
+export function computePolygonArea(profile: readonly [number, number][]): number {
+  let sum = 0;
+  const n = profile.length;
+  for (let i = 0; i < n; i++) {
+    const [x1, y1] = profile[i];
+    const [x2, y2] = profile[(i + 1) % n];
+    sum += x1 * y2 - x2 * y1;
+  }
+  return Math.abs(sum) / 2;
+}
+
+/**
+ * Returns true if the implicitly closed 2D polygon self-intersects
+ * (non-adjacent edges cross/touch or adjacent edges fold back 180 degrees).
+ */
+export function isPolygonSelfIntersecting(profile: readonly [number, number][]): boolean {
+  const n = profile.length;
+  if (n < 3) return false;
+
+  // Adjacent edge 180-degree fold-back check
+  for (let i = 0; i < n; i++) {
+    const a = profile[i];
+    const b = profile[(i + 1) % n];
+    const c = profile[(i + 2) % n];
+    const v1x = b[0] - a[0];
+    const v1y = b[1] - a[1];
+    const v2x = c[0] - b[0];
+    const v2y = c[1] - b[1];
+    const len1 = Math.hypot(v1x, v1y);
+    const len2 = Math.hypot(v2x, v2y);
+    const tol = 1e-9 * Math.max(1, len1, len2);
+    const cross = v1x * v2y - v1y * v2x;
+    const dot = v1x * v2x + v1y * v2y;
+    if (Math.abs(cross) <= tol && dot < -1e-12) {
+      return true;
+    }
+  }
+
+  // Non-adjacent edge intersection check
+  for (let i = 0; i < n; i++) {
+    const a = profile[i];
+    const b = profile[(i + 1) % n];
+    for (let j = i + 2; j < n; j++) {
+      if (i === 0 && j === n - 1) continue; // adjacent across wrap-around
+      const c = profile[j];
+      const d = profile[(j + 1) % n];
+      if (segmentsIntersect2D(a, b, c, d)) {
+        return true;
+      }
+    }
+  }
+
+  return false;
 }
 
 /**
@@ -286,6 +418,126 @@ export function validatePartDimensions(
           );
         }
       }
+    }
+  } else if (primitive === "extrude") {
+    const height = (dims as any).height;
+    if (height === undefined || height === null) {
+      errors.push(`${partRef}: primitive 'extrude' missing required dimension 'height'.`);
+    } else if (!isFiniteNumber(height)) {
+      errors.push(`${partRef}: dimension 'height' must be a finite number, received ${height}.`);
+    } else {
+      const hBound = bounds.height;
+      if (hBound && (height < hBound.min || height > hBound.max)) {
+        errors.push(
+          `${partRef}: dimension 'height' (${height} ${unitLabel}) is outside bounds [${hBound.min}, ${hBound.max}] ${unitLabel} for primitive 'extrude'.`
+        );
+      }
+    }
+
+    const rawProfile = (dims as any).profile;
+    if (!Array.isArray(rawProfile)) {
+      errors.push(`${partRef}: primitive 'extrude' missing required array dimension 'profile'.`);
+      return;
+    }
+
+    if (rawProfile.length < MIN_EXTRUDE_PROFILE_POINTS) {
+      errors.push(
+        `${partRef}: primitive 'extrude' profile requires at least ${MIN_EXTRUDE_PROFILE_POINTS} points, received ${rawProfile.length}.`
+      );
+      return;
+    }
+
+    if (rawProfile.length > MAX_EXTRUDE_PROFILE_POINTS) {
+      errors.push(
+        `${partRef}: primitive 'extrude' profile exceeds maximum of ${MAX_EXTRUDE_PROFILE_POINTS} points, received ${rawProfile.length}.`
+      );
+      return;
+    }
+
+    const pts: [number, number][] = [];
+    let coordsValid = true;
+    for (let i = 0; i < rawProfile.length; i++) {
+      const pt = rawProfile[i];
+      if (!Array.isArray(pt) || pt.length !== 2) {
+        errors.push(
+          `${partRef}: primitive 'extrude' profile[${i}] must be a 2-element coordinate [x, y].`
+        );
+        coordsValid = false;
+        continue;
+      }
+      if (!isFiniteNumber(pt[0]) || !isFiniteNumber(pt[1])) {
+        errors.push(
+          `${partRef}: non-finite coordinate in extrude profile[${i}] (${pt[0]}, ${pt[1]}).`
+        );
+        coordsValid = false;
+        continue;
+      }
+      pts.push([pt[0], pt[1]]);
+    }
+
+    if (!coordsValid) {
+      return;
+    }
+
+    const n = pts.length;
+    if (
+      Math.abs(pts[0][0] - pts[n - 1][0]) <= 1e-9 &&
+      Math.abs(pts[0][1] - pts[n - 1][1]) <= 1e-9
+    ) {
+      errors.push(
+        `${partRef}: primitive 'extrude' profile must be closed implicitly (do not repeat the first point).`
+      );
+    } else {
+      for (let i = 0; i < n - 1; i++) {
+        if (
+          Math.abs(pts[i][0] - pts[i + 1][0]) <= 1e-9 &&
+          Math.abs(pts[i][1] - pts[i + 1][1]) <= 1e-9
+        ) {
+          errors.push(
+            `${partRef}: primitive 'extrude' profile contains duplicate consecutive points at index ${i} and ${i + 1}.`
+          );
+          break;
+        }
+      }
+    }
+
+    let minX = Infinity;
+    let maxX = -Infinity;
+    let minY = Infinity;
+    let maxY = -Infinity;
+    for (const [x, y] of pts) {
+      if (x < minX) minX = x;
+      if (x > maxX) maxX = x;
+      if (y < minY) minY = y;
+      if (y > maxY) maxY = y;
+    }
+    const profileWidth = maxX - minX;
+    const profileDepth = maxY - minY;
+
+    const widthBound = bounds.width;
+    if (widthBound && (profileWidth < widthBound.min || profileWidth > widthBound.max)) {
+      errors.push(
+        `${partRef}: dimension 'profile width' (${profileWidth} ${unitLabel}) is outside bounds [${widthBound.min}, ${widthBound.max}] ${unitLabel} for primitive 'extrude'.`
+      );
+    }
+    const depthBound = bounds.depth;
+    if (depthBound && (profileDepth < depthBound.min || profileDepth > depthBound.max)) {
+      errors.push(
+        `${partRef}: dimension 'profile depth' (${profileDepth} ${unitLabel}) is outside bounds [${depthBound.min}, ${depthBound.max}] ${unitLabel} for primitive 'extrude'.`
+      );
+    }
+
+    const area = computePolygonArea(pts);
+    if (area <= 1e-9) {
+      errors.push(
+        `${partRef}: primitive 'extrude' profile polygon has zero area (collinear or degenerate).`
+      );
+    }
+
+    if (isPolygonSelfIntersecting(pts)) {
+      errors.push(
+        `${partRef}: primitive 'extrude' profile polygon is self-intersecting.`
+      );
     }
   }
 }

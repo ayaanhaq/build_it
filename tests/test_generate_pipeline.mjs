@@ -51,6 +51,7 @@ const testResults = {
   incompleteOutputRetriesWithSameRequestAndHigherTokens: {},
   retryMissingShapeRejectedBeforeValidator: {},
   completenessCheckSuite: {},
+  extrudeNormalizationAndBounds: {},
   passed: true,
 };
 
@@ -86,9 +87,12 @@ async function runTests() {
 
   const containsRequest = prompt.includes('Custom Oak Bookshelf');
   const containsSchema = prompt.includes('schemaVersion');
-  const containsPrimitives = ['box', 'cylinder', 'lathe', 'bevel', 'spring'].every((p) =>
+  const containsPrimitives = ['box', 'cylinder', 'lathe', 'bevel', 'spring', 'extrude'].every((p) =>
     prompt.includes(p)
   );
+  const containsExtrudeExample =
+    prompt.includes('[[0,0],[60,0],[60,10],[10,10],[10,60],[0,60]]') &&
+    prompt.includes('30');
   const containsBounds = prompt.includes('5000') && prompt.includes('2500');
   const staysMillimeters =
     prompt.includes('MILLIMETERS') &&
@@ -100,6 +104,7 @@ async function runTests() {
     containsRequest,
     containsSchema,
     containsPrimitives,
+    containsExtrudeExample,
     containsBounds,
     staysMillimeters,
     containsPalettes,
@@ -107,6 +112,7 @@ async function runTests() {
       containsRequest &&
       containsSchema &&
       containsPrimitives &&
+      containsExtrudeExample &&
       containsBounds &&
       staysMillimeters &&
       containsPalettes,
@@ -1437,6 +1443,129 @@ async function runTests() {
       resMissingBackPanel.error.toLowerCase().includes('back panel'),
   };
   if (!testResults.completenessCheckSuite.valid) {
+    testResults.passed = false;
+  }
+
+  // 34. Extrude normalization: 100 mm x 50 mm profile and 40 mm height normalizes to 10 x 5 profile and height 4
+  const rawExtrudeScene = {
+    schemaVersion: 1,
+    steps: [
+      {
+        stepNumber: 1,
+        title: 'Extruded Plate',
+        cameraPreset: { distance: 50, phi: 1.2, theta: 0.7 },
+        parts: [
+          {
+            id: 'extrude_plate_1',
+            name: 'Extruded Plate',
+            primitive: 'extrude',
+            dimensions: {
+              profile: [
+                [0, 0],
+                [100, 0],
+                [100, 50],
+                [0, 50],
+              ],
+              height: 40,
+            },
+            position: { x: 20, y: 0, z: -10 },
+            rotation: { x: 0, y: 45, z: 0 },
+            color: 'grey',
+            material: 'steel',
+            step: 1,
+            qty: 1,
+          },
+        ],
+      },
+    ],
+  };
+  const normExtrudeScene = normalizeSceneToViewerUnits(rawExtrudeScene);
+  const normExtrudePart = normExtrudeScene.steps[0]?.parts?.[0];
+  const normExtrudeStep = normExtrudeScene.steps[0];
+  const expectedNormProfile = [
+    [0, 0],
+    [10, 0],
+    [10, 5],
+    [0, 5],
+  ];
+  const inputProfileUntouched =
+    JSON.stringify(rawExtrudeScene.steps[0].parts[0].dimensions.profile) ===
+    JSON.stringify([
+      [0, 0],
+      [100, 0],
+      [100, 50],
+      [0, 50],
+    ]);
+
+  const expectedRotatedExtent = (10 + 5) * Math.SQRT1_2;
+  const expectedRotatedDist = expectedRotatedExtent * 1.6;
+  const distMatches =
+    typeof normExtrudeStep?.cameraPreset?.distance === 'number' &&
+    Math.abs(normExtrudeStep.cameraPreset.distance - expectedRotatedDist) < 1e-6;
+
+  // Also run end-to-end generateScene with an L-bracket extrude part
+  const lBracketStepJson = JSON.stringify({
+    stepNumber: 1,
+    title: 'Mount Wall Bracket',
+    description: 'Position the steel L-bracket support.',
+    parts: [
+      {
+        id: 'wall_l_bracket',
+        name: 'Wall L-Bracket',
+        primitive: 'extrude',
+        dimensions: {
+          profile: [
+            [0, 0],
+            [60, 0],
+            [60, 10],
+            [10, 10],
+            [10, 60],
+            [0, 60],
+          ],
+          height: 30,
+        },
+        position: { x: 0, y: 0, z: 0 },
+        rotation: { x: 0, y: 0, z: 0 },
+        color: 'grey',
+        material: 'steel',
+        step: 1,
+        qty: 1,
+      },
+    ],
+  });
+  const resExtrudeE2E = await generateScene(
+    'build a wall-mounted L-bracket',
+    new FakeModelClient([[lBracketStepJson + '\n']])
+  );
+  const e2eBracketPart = resExtrudeE2E.steps[0]?.parts?.[0];
+
+  testResults.extrudeNormalizationAndBounds = {
+    profile: normExtrudePart?.dimensions?.profile,
+    height: normExtrudePart?.dimensions?.height,
+    position: normExtrudePart?.position,
+    rotation: normExtrudePart?.rotation,
+    cameraPreset: normExtrudeStep?.cameraPreset,
+    inputProfileUntouched,
+    e2eSuccess: resExtrudeE2E.success,
+    e2eBracketHeight: e2eBracketPart?.dimensions?.height,
+    e2eBracketPointCount: e2eBracketPart?.dimensions?.profile?.length,
+    valid:
+      JSON.stringify(normExtrudePart?.dimensions?.profile) ===
+        JSON.stringify(expectedNormProfile) &&
+      normExtrudePart?.dimensions?.height === 4 &&
+      normExtrudePart?.position?.x === 2 &&
+      normExtrudePart?.position?.y === 0 &&
+      normExtrudePart?.position?.z === -1 &&
+      normExtrudePart?.rotation?.y === 45 &&
+      normExtrudeStep?.cameraPreset?.phi === 1.2 &&
+      normExtrudeStep?.cameraPreset?.theta === 0.7 &&
+      distMatches &&
+      inputProfileUntouched &&
+      resExtrudeE2E.success === true &&
+      e2eBracketPart?.dimensions?.height === 3 &&
+      e2eBracketPart?.dimensions?.profile?.length === 6,
+  };
+  if (!testResults.extrudeNormalizationAndBounds.valid) {
     testResults.passed = false;
   }
 

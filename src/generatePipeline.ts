@@ -110,6 +110,13 @@ export function buildPrompt(
   const schemaStr =
     typeof schema === "string" ? schema : JSON.stringify(schema, null, 2);
   const primitivesList = Object.keys(primitiveTable).join(", ");
+  const extrudeGuidance = Object.prototype.hasOwnProperty.call(primitiveTable, "extrude")
+    ? [
+        "",
+        "For primitive 'extrude': closed 2D polygon in the XZ plane extruded along +Y by height (in millimeters, relative to position; 3 to 64 points; do not repeat the first point).",
+        'Example L-bracket: {"primitive": "extrude", "dimensions": {"profile": [[0,0],[60,0],[60,10],[10,10],[10,60],[0,60]], "height": 30}}',
+      ]
+    : [];
   const boundsStr = JSON.stringify(primitiveTable, null, 2);
   const palettesStr = paletteNames.join(", ");
 
@@ -122,6 +129,7 @@ export function buildPrompt(
     "",
     "=== ALLOWED PRIMITIVES ===",
     primitivesList,
+    ...extrudeGuidance,
     "",
     "=== DIMENSION BOUNDS (MILLIMETERS & CONSTRAINTS) ===",
     boundsStr,
