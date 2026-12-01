@@ -820,6 +820,7 @@ export class ThreeDeskViewer {
   private stepGroups: Map<number, THREE.Group> = new Map();
   private partMeshes: Map<string, THREE.Mesh> = new Map();
   private allInteractiveMeshes: THREE.Mesh[] = [];
+  private daisObjects: THREE.Object3D[] = [];
   private hoveredMesh: THREE.Mesh | null = null;
   private selectedMesh: THREE.Mesh | null = null;
 
@@ -879,11 +880,13 @@ export class ThreeDeskViewer {
     this.setupLighting();
 
     // 5. Ground Contact Shadow & Platform (Pass 6)
+    if (options.scene) {
+      this.currentScene = options.scene;
+    }
     this.setupGround();
 
     // 6. Build Beveled Geometry Kernel & Ink Outlines (Pass 2)
     if (options.scene) {
-      this.currentScene = options.scene;
       this.buildSceneModel(options.scene);
     } else {
       this.buildDeskModel();
@@ -965,6 +968,17 @@ export class ThreeDeskViewer {
     const grid = new THREE.GridHelper(90, 18, 0x25262c, 0x16171a);
     grid.position.y = 0.02;
     this.scene.add(grid);
+
+    this.daisObjects = [dais, contactDisc, grid];
+    this.updateGroundPlatformVisibility();
+  }
+
+  private updateGroundPlatformVisibility(): void {
+    const showDeskPlatform =
+      this.currentScene === null || this.currentScene.name === "desk";
+    for (const obj of this.daisObjects) {
+      obj.visible = showDeskPlatform;
+    }
   }
 
   /**
@@ -1034,6 +1048,7 @@ export class ThreeDeskViewer {
 
     this.stepGroups.set(step.stepNumber, group);
     this.scene.add(group);
+    this.updateGroundPlatformVisibility();
 
     if (step.cameraPreset) {
       this.targetDistance = step.cameraPreset.distance;
@@ -1123,10 +1138,12 @@ export class ThreeDeskViewer {
     this.hoveredMesh = null;
 
     this.currentScene = { ...scene, steps: [] };
+    this.updateGroundPlatformVisibility();
     for (const step of scene.steps) {
       this.appendStep(step, false);
     }
     this.currentScene = scene;
+    this.updateGroundPlatformVisibility();
     this.setStep(this.currentStep, false);
   }
 
