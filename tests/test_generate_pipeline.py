@@ -32,6 +32,7 @@ class GeneratePipelineTests(unittest.TestCase):
         self.assertTrue(bp["containsRequest"], "buildPrompt missing request text")
         self.assertTrue(bp["containsSchema"], "buildPrompt missing schema content")
         self.assertTrue(bp["containsPrimitives"], "buildPrompt missing supported primitive list")
+        self.assertTrue(bp["containsExtrudeExample"], "buildPrompt missing extrude L-bracket example")
         self.assertTrue(bp["containsBounds"], "buildPrompt missing dimension bounds table")
         self.assertTrue(bp["containsPalettes"], "buildPrompt missing allowed palette names")
         self.assertTrue(bp["valid"])
@@ -270,6 +271,20 @@ class GeneratePipelineTests(unittest.TestCase):
         self.assertEqual(res["retriedCount"], 1)
         self.assertFalse(res["unfixedSuccess"])
         self.assertIn("back panel", res["unfixedError"].lower())
+        self.assertTrue(res["valid"])
+
+    def test_extrude_normalization_and_bounds(self):
+        import math
+        res = self.data["extrudeNormalizationAndBounds"]
+        self.assertEqual(res["profile"], [[0, 0], [10, 0], [10, 5], [0, 5]])
+        self.assertEqual(res["height"], 4)
+        self.assertAlmostEqual(res["cameraPreset"]["distance"], 15 * math.sqrt(0.5) * 1.6, places=6)
+        self.assertEqual(res["cameraPreset"]["phi"], 1.2)
+        self.assertEqual(res["cameraPreset"]["theta"], 0.7)
+        self.assertTrue(res["inputProfileUntouched"])
+        self.assertTrue(res["e2eSuccess"])
+        self.assertEqual(res["e2eBracketHeight"], 3)
+        self.assertEqual(res["e2eBracketPointCount"], 6)
         self.assertTrue(res["valid"])
 
 

@@ -106,7 +106,7 @@ class SceneValidatorTests(unittest.TestCase):
         errors = run_validator(scene)
         expected_error = (
             "Part 'part_pyramid': unknown primitive type 'pyramid'. "
-            "Must be one of: box, cylinder, lathe, bevel, spring."
+            "Must be one of: box, cylinder, lathe, bevel, spring, extrude."
         )
         self.assertIn(expected_error, errors)
 
@@ -294,7 +294,7 @@ class SceneStepValidatorTests(unittest.TestCase):
         errors = run_step_validator(step)
         expected = (
             "Part 'part_cone': unknown primitive type 'cone'. "
-            "Must be one of: box, cylinder, lathe, bevel, spring."
+            "Must be one of: box, cylinder, lathe, bevel, spring, extrude."
         )
         self.assertIn(expected, errors)
 
@@ -616,6 +616,105 @@ class SceneCompletenessTests(unittest.TestCase):
         scene = {"schemaVersion": 1, "steps": self._base_bookcase_steps(include_back=True)}
         errors = run_validator(scene)
         self.assertEqual(errors, [])
+
+
+class ExtrudeValidatorTests(unittest.TestCase):
+    def _make_extrude_step(self, profile, height, part_id="extrude_1"):
+        return {
+            "stepNumber": 1,
+            "title": "Extrude Bracket",
+            "parts": [
+                {
+                    "id": part_id,
+                    "name": "L-Bracket",
+                    "primitive": "extrude",
+                    "dimensions": {"profile": profile, "height": height},
+                    "position": {"x": 0.0, "y": 0.0, "z": 0.0},
+                    "rotation": {"x": 0.0, "y": 0.0, "z": 0.0},
+                    "color": "grey",
+                    "material": "steel",
+                    "step": 1,
+                    "qty": 1,
+                }
+            ],
+        }
+
+    def test_valid_l_bracket_passes(self):
+        # mm (PRIMITIVE_BOUNDS)
+        step_mm = self._make_extrude_step(
+            [[0, 0], [60, 0], [60, 10], [10, 10], [10, 60], [0, 60]],
+            30,
+            part_id="l_bracket_mm",
+        )
+        self.assertEqual(run_step_validator(step_mm), [])
+
+        # cm (VIEWER_PRIMITIVE_BOUNDS)
+        step_cm = self._make_extrude_step(
+            [[0, 0], [6, 0], [6, 1], [1, 1], [1, 6], [0, 6]],
+            3,
+            part_id="l_bracket_cm",
+        )
+        self.assertEqual(run_step_validator(step_cm, {"useViewerBounds": True}), [])
+
+    def test_fewer_than_3_points_rejected(self):
+        step = self._make_extrude_step([[0, 0], [10, 0]], 3.0)
+        errors = run_step_validator(step, {"useViewerBounds": True})
+        self.assertTrue(any("at least 3 points" in e for e in errors), errors)
+
+    def test_more_than_64_points_rejected(self):
+        import math
+        pts = [
+            [round(5.0 * math.cos(2 * math.pi * i / 65), 4), round(5.0 * math.sin(2 * math.pi * i / 65), 4)]
+            for i in range(65)
+        ]
+        step = self._make_extrude_step(pts, 3.0)
+        errors = run_step_validator(step, {"useViewerBounds": True})
+        self.assertTrue(any("maximum of 64 points" in e for e in errors), errors)
+
+    def test_self_intersecting_polygon_rejected(self):
+        # Bow-tie quad
+        step = self._make_extrude_step([[0, 0], [10, 10], [10, 0], [0, 10]], 3.0)
+        errors = run_step_validator(step, {"useViewerBounds": True})
+        self.assertTrue(any("self-intersecting" in e for e in errors), errors)
+
+        # Vertex touching non-adjacent edge
+        step2 = self._make_extrude_step([[0, 0], [20, 0], [20, 20], [10, 0], [0, 20]], 3.0)
+        errors2 = run_step_validator(step2, {"useViewerBounds": True})
+        self.assertTrue(any("self-intersecting" in e for e in errors2), errors2)
+
+    def test_zero_area_polygon_rejected(self):
+        step = self._make_extrude_step([[0, 0], [10, 0], [20, 0]], 3.0)
+        errors = run_step_validator(step, {"useViewerBounds": True})
+        self.assertTrue(any("zero area" in e for e in errors), errors)
+
+    def test_non_finite_coordinates_rejected(self):
+        step_nan = self._make_extrude_step([[0, 0], ["__NAN__", 0], [10, 10]], 3.0)
+        errors_nan = run_step_validator(step_nan, {"useViewerBounds": True})
+        self.assertTrue(any("non-finite" in e for e in errors_nan), errors_nan)
+
+        step_inf = self._make_extrude_step([[0, 0], [10, "__INFINITY__"], [10, 10]], 3.0)
+        errors_inf = run_step_validator(step_inf, {"useViewerBounds": True})
+        self.assertTrue(any("non-finite" in e for e in errors_inf), errors_inf)
+
+    def test_height_out_of_range_rejected(self):
+        profile = [[0, 0], [6, 0], [6, 1], [1, 1], [1, 6], [0, 6]]
+        # Zero / negative height
+        errors_zero = run_step_validator(self._make_extrude_step(profile, 0), {"useViewerBounds": True})
+        self.assertTrue(any("outside bounds" in e and "height" in e for e in errors_zero), errors_zero)
+        # Above 500 cm
+        errors_high = run_step_validator(self._make_extrude_step(profile, 600), {"useViewerBounds": True})
+        self.assertTrue(any("outside bounds [0.01, 500] cm" in e and "height" in e for e in errors_high), errors_high)
+
+    def test_profile_bounding_box_out_of_viewer_bounds_rejected(self):
+        # Width 600 cm > 500 cm
+        step_wide = self._make_extrude_step([[0, 0], [600, 0], [600, 10], [0, 10]], 3.0)
+        errors_wide = run_step_validator(step_wide, {"useViewerBounds": True})
+        self.assertTrue(any("outside bounds [0.01, 500] cm" in e and "profile width" in e for e in errors_wide), errors_wide)
+
+    def test_repeated_first_point_rejected(self):
+        step = self._make_extrude_step([[0, 0], [6, 0], [6, 6], [0, 0]], 3.0)
+        errors = run_step_validator(step, {"useViewerBounds": True})
+        self.assertTrue(any("do not repeat the first point" in e for e in errors), errors)
 
 
 if __name__ == "__main__":

@@ -1,4 +1,5 @@
 import { validateScene, validateStep } from '../src/sceneValidator.ts';
+import { VIEWER_PRIMITIVE_BOUNDS } from '../src/sceneUnits.ts';
 import fs from 'fs';
 
 try {
@@ -33,7 +34,17 @@ try {
     if (Array.isArray(context.validStepNumbers)) {
       context.validStepNumbers = new Set(context.validStepNumbers);
     }
+    if (context.useViewerBounds) {
+      context.primitiveTable = VIEWER_PRIMITIVE_BOUNDS;
+      context.unitLabel = 'cm';
+      delete context.useViewerBounds;
+    }
     errors = validateStep(data.step, context);
+  } else if (data && data._mode === 'scene_viewer') {
+    errors = validateScene(data.scene, {
+      primitiveTable: VIEWER_PRIMITIVE_BOUNDS,
+      unitLabel: 'cm',
+    });
   } else {
     errors = validateScene(data);
   }

@@ -11,7 +11,7 @@
     "dev": "vite",
     "build": "tsc && vite build",
     "typecheck": "tsc --noEmit",
-    "test": "python -m unittest discover tests",
+    "test": "node -e \"const { spawnSync } = require('node:child_process'); const py = ['python3', 'python'].find((c) => spawnSync(c, ['--version'], { stdio: 'ignore' }).status === 0) || 'python'; const r = spawnSync(py, ['-m', 'unittest', 'discover', 'tests'], { stdio: 'inherit' }); process.exit(r.status ?? 1);\"",
     "generate:scene": "node --experimental-strip-types scripts/generate-scene.ts",
     "dev:server": "node --experimental-strip-types server/generateServer.ts"
   },

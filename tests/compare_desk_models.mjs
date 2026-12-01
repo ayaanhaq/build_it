@@ -130,7 +130,55 @@ try {
     lathe: PRIMITIVE_BUILDERS.lathe({ radius: 8, height: 16 }) instanceof THREE.BufferGeometry,
     bevel: PRIMITIVE_BUILDERS.bevel({ width: 20, height: 5, depth: 15, bevelSize: 1 }) instanceof THREE.BufferGeometry,
     spring: PRIMITIVE_BUILDERS.spring({ radius: 5, height: 30, coils: 4 }) instanceof THREE.BufferGeometry,
+    extrude: PRIMITIVE_BUILDERS.extrude({
+      profile: [[0, 0], [6, 0], [6, 1], [1, 1], [1, 6], [0, 6]],
+      height: 3,
+    }) instanceof THREE.BufferGeometry,
   };
+
+  // 8b. L-bracket extrude bounding box and camera target check
+  const lBracketScene = {
+    schemaVersion: 1,
+    name: 'l-bracket',
+    steps: [
+      {
+        stepNumber: 1,
+        title: 'L-Bracket Support',
+        parts: [
+          {
+            id: 'l_bracket_1',
+            name: 'L-Bracket',
+            primitive: 'extrude',
+            dimensions: {
+              profile: [[0, 0], [6, 0], [6, 1], [1, 1], [1, 6], [0, 6]],
+              height: 3,
+            },
+            position: { x: 0, y: 0, z: 0 },
+            rotation: { x: 0, y: 0, z: 0 },
+            color: 'grey',
+            material: 'steel',
+            step: 1,
+            qty: 1,
+          },
+        ],
+      },
+    ],
+  };
+  const lBracketModel = buildSceneModel(lBracketScene);
+  const lBracketBox = new THREE.Box3().setFromObject(lBracketModel.rootGroup);
+  const lBracketTarget = computeCameraTargetForGroups(
+    lBracketModel.stepGroups,
+    1,
+    lBracketScene.name
+  );
+  const extrudeLBracketValid =
+    Math.abs(lBracketBox.min.x - 0) < 1e-4 &&
+    Math.abs(lBracketBox.max.x - 6) < 1e-4 &&
+    Math.abs(lBracketBox.min.y - 0) < 1e-4 &&
+    Math.abs(lBracketBox.max.y - 3) < 1e-4 &&
+    Math.abs(lBracketBox.min.z - 0) < 1e-4 &&
+    Math.abs(lBracketBox.max.z - 6) < 1e-4 &&
+    Math.abs(lBracketTarget.y - 1.5) < 1e-4;
 
   // 9. Camera target height test: 180 cm tall model -> target y ≈ 90; desk fixture keeps y = 18
   const tallBookcaseScene = {
@@ -208,6 +256,12 @@ try {
     partialFiveStepStepCount: 2,
     undoValid,
     primitiveSmokeTest,
+    extrudeLBracketCheck: {
+      min: { x: lBracketBox.min.x, y: lBracketBox.min.y, z: lBracketBox.min.z },
+      max: { x: lBracketBox.max.x, y: lBracketBox.max.y, z: lBracketBox.max.z },
+      targetY: lBracketTarget.y,
+      valid: extrudeLBracketValid,
+    },
     cameraTargetCheck: {
       bookcaseTargetY: bookcaseTarget.y,
       unnamedTargetY: unnamedTarget.y,
@@ -228,6 +282,7 @@ try {
       incrementalMatchesFull &&
       partialFiveStepValid &&
       undoValid &&
+      extrudeLBracketValid &&
       cameraTargetValid,
   };
 

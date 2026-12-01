@@ -42,6 +42,18 @@ function scaleSpatialNumber(value: unknown, factor: number): unknown {
   return value;
 }
 
+function normalizeProfile(profile: unknown, factor: number): unknown {
+  if (!Array.isArray(profile)) {
+    return profile;
+  }
+  return profile.map((pt) => {
+    if (!Array.isArray(pt)) {
+      return pt;
+    }
+    return pt.map((coord) => scaleSpatialNumber(coord, factor));
+  });
+}
+
 function normalizeDimensions(
   dims: Record<string, unknown>,
   factor: number
@@ -51,9 +63,13 @@ function normalizeDimensions(
   }
   const normalized: Record<string, unknown> = {};
   for (const [key, val] of Object.entries(dims)) {
-    normalized[key] = NON_SPATIAL_DIMENSION_KEYS.has(key)
-      ? val
-      : scaleSpatialNumber(val, factor);
+    if (key === "profile") {
+      normalized[key] = normalizeProfile(val, factor);
+    } else if (NON_SPATIAL_DIMENSION_KEYS.has(key)) {
+      normalized[key] = val;
+    } else {
+      normalized[key] = scaleSpatialNumber(val, factor);
+    }
   }
   return normalized;
 }
@@ -105,7 +121,12 @@ function normalizePart(part: ScenePart, factor: number): ScenePart {
   };
 }
 
-function getLocalHalfExtents(part: ScenePart): [number, number, number] | null {
+interface LocalBoxBounds {
+  min: [number, number, number];
+  max: [number, number, number];
+}
+
+function getLocalBounds(part: ScenePart): LocalBoxBounds | null {
   const dims = part?.dimensions as Record<string, unknown> | undefined;
   if (!dims || typeof dims !== "object") {
     return null;
@@ -120,7 +141,10 @@ function getLocalHalfExtents(part: ScenePart): [number, number, number] | null {
       const h = num(dims.height);
       const d = num(dims.depth);
       if (w === undefined || h === undefined || d === undefined) return null;
-      return [w / 2, h / 2, d / 2];
+      return {
+        min: [-w / 2, -h / 2, -d / 2],
+        max: [w / 2, h / 2, d / 2],
+      };
     }
     case "cylinder": {
       const h = num(dims.height);
@@ -130,20 +154,61 @@ function getLocalHalfExtents(part: ScenePart): [number, number, number] | null {
         num(dims.radiusBottom) ?? 0
       );
       if (h === undefined || r <= 0) return null;
-      return [r, h / 2, r];
+      return {
+        min: [-r, -h / 2, -r],
+        max: [r, h / 2, r],
+      };
     }
     case "lathe": {
       const r = num(dims.radius);
       const h = num(dims.height);
       if (r === undefined || h === undefined) return null;
-      return [r, h / 2, r];
+      return {
+        min: [-r, -h / 2, -r],
+        max: [r, h / 2, r],
+      };
     }
     case "spring": {
       const r = num(dims.radius);
       const h = num(dims.height);
       const wire = num(dims.wireRadius) ?? Math.min((r ?? 0) * 0.1, 1.0);
       if (r === undefined || h === undefined) return null;
-      return [r + wire, h / 2 + wire, r + wire];
+      return {
+        min: [-(r + wire), -(h / 2 + wire), -(r + wire)],
+        max: [r + wire, h / 2 + wire, r + wire],
+      };
+    }
+    case "extrude": {
+      const h = typeof dims.height === "number" && Number.isFinite(dims.height) && dims.height > 0
+        ? dims.height
+        : undefined;
+      if (h === undefined || !Array.isArray(dims.profile) || dims.profile.length === 0) {
+        return null;
+      }
+      let minX = Infinity;
+      let maxX = -Infinity;
+      let minZ = Infinity;
+      let maxZ = -Infinity;
+      for (const pt of dims.profile) {
+        if (
+          !Array.isArray(pt) ||
+          pt.length < 2 ||
+          typeof pt[0] !== "number" ||
+          !Number.isFinite(pt[0]) ||
+          typeof pt[1] !== "number" ||
+          !Number.isFinite(pt[1])
+        ) {
+          return null;
+        }
+        if (pt[0] < minX) minX = pt[0];
+        if (pt[0] > maxX) maxX = pt[0];
+        if (pt[1] < minZ) minZ = pt[1];
+        if (pt[1] > maxZ) maxZ = pt[1];
+      }
+      return {
+        min: [minX, 0, minZ],
+        max: [maxX, h, maxZ],
+      };
     }
     default:
       return null;
@@ -161,10 +226,10 @@ interface AabbBounds {
 }
 
 function expandAabbByPart(bounds: AabbBounds, part: ScenePart): void {
-  const half = getLocalHalfExtents(part);
+  const local = getLocalBounds(part);
   const pos = part?.position;
   if (
-    !half ||
+    !local ||
     !pos ||
     typeof pos.x !== "number" ||
     !Number.isFinite(pos.x) ||
@@ -175,6 +240,17 @@ function expandAabbByPart(bounds: AabbBounds, part: ScenePart): void {
   ) {
     return;
   }
+
+  const lc: [number, number, number] = [
+    (local.min[0] + local.max[0]) / 2,
+    (local.min[1] + local.max[1]) / 2,
+    (local.min[2] + local.max[2]) / 2,
+  ];
+  const half: [number, number, number] = [
+    (local.max[0] - local.min[0]) / 2,
+    (local.max[1] - local.min[1]) / 2,
+    (local.max[2] - local.min[2]) / 2,
+  ];
 
   const degToRad = Math.PI / 180;
   const rot = part.rotation;
@@ -209,6 +285,10 @@ function expandAabbByPart(bounds: AabbBounds, part: ScenePart): void {
   const m32 = cz * sx + cx * sy * sz;
   const m33 = cx * cy;
 
+  const worldCenterX = pos.x + m11 * lc[0] + m12 * lc[1] + m13 * lc[2];
+  const worldCenterY = pos.y + m21 * lc[0] + m22 * lc[1] + m23 * lc[2];
+  const worldCenterZ = pos.z + m31 * lc[0] + m32 * lc[1] + m33 * lc[2];
+
   const hx =
     Math.abs(m11) * half[0] + Math.abs(m12) * half[1] + Math.abs(m13) * half[2];
   const hy =
@@ -216,12 +296,12 @@ function expandAabbByPart(bounds: AabbBounds, part: ScenePart): void {
   const hz =
     Math.abs(m31) * half[0] + Math.abs(m32) * half[1] + Math.abs(m33) * half[2];
 
-  const minX = pos.x - hx;
-  const maxX = pos.x + hx;
-  const minY = pos.y - hy;
-  const maxY = pos.y + hy;
-  const minZ = pos.z - hz;
-  const maxZ = pos.z + hz;
+  const minX = worldCenterX - hx;
+  const maxX = worldCenterX + hx;
+  const minY = worldCenterY - hy;
+  const maxY = worldCenterY + hy;
+  const minZ = worldCenterZ - hz;
+  const maxZ = worldCenterZ + hz;
 
   if (bounds.empty) {
     bounds.minX = minX;

@@ -135,7 +135,19 @@ class SceneSchemaSyncTests(unittest.TestCase):
         ts_primitives = extract_ts_union_literals(self.ts_content, "ScenePrimitiveType")
         schema_primitives = sorted(self.schema["definitions"]["ScenePrimitiveType"]["enum"])
         self.assertEqual(schema_primitives, ts_primitives)
-        self.assertEqual(schema_primitives, ["bevel", "box", "cylinder", "lathe", "spring"])
+        self.assertEqual(schema_primitives, ["bevel", "box", "cylinder", "extrude", "lathe", "spring"])
+
+    def test_extrude_dimensions_definition(self):
+        extrude_def = self.schema["definitions"].get("ExtrudeDimensions")
+        self.assertIsNotNone(extrude_def)
+        self.assertEqual(sorted(extrude_def.get("required", [])), ["height", "profile"])
+        profile_prop = extrude_def["properties"]["profile"]
+        self.assertEqual(profile_prop.get("minItems"), 3)
+        self.assertEqual(profile_prop.get("maxItems"), 64)
+        height_prop = extrude_def["properties"]["height"]
+        box_depth_prop = self.schema["definitions"]["BoxDimensions"]["properties"]["depth"]
+        self.assertEqual(height_prop.get("minimum"), box_depth_prop.get("minimum"))
+        self.assertEqual(height_prop.get("maximum"), box_depth_prop.get("maximum"))
 
     def test_real_tones_palette_sync(self):
         ts_tones = extract_ts_union_literals(self.ts_content, "RealToneColor")

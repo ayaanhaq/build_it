@@ -76,11 +76,22 @@ class SceneRendererTests(unittest.TestCase):
 
     def test_all_primitives_build_valid_buffer_geometries(self):
         smoke = self.comparison.get("primitiveSmokeTest", {})
-        for primitive in ("box", "cylinder", "lathe", "bevel", "spring"):
+        for primitive in ("box", "cylinder", "lathe", "bevel", "spring", "extrude"):
             self.assertTrue(
                 smoke.get(primitive),
                 f"Primitive builder for {primitive} did not produce a BufferGeometry",
             )
+
+    def test_extrude_l_bracket_bounding_box_and_camera_target(self):
+        check = self.comparison.get("extrudeLBracketCheck", {})
+        self.assertTrue(check.get("valid"), f"Extrude L-bracket check failed: {check}")
+        self.assertAlmostEqual(check["min"]["x"], 0.0, places=4)
+        self.assertAlmostEqual(check["max"]["x"], 6.0, places=4)
+        self.assertAlmostEqual(check["min"]["y"], 0.0, places=4)
+        self.assertAlmostEqual(check["max"]["y"], 3.0, places=4)
+        self.assertAlmostEqual(check["min"]["z"], 0.0, places=4)
+        self.assertAlmostEqual(check["max"]["z"], 6.0, places=4)
+        self.assertAlmostEqual(check["targetY"], 1.5, places=4)
 
     def test_incremental_step_appending_matches_full_scene(self):
         self.assertTrue(

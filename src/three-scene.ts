@@ -11,6 +11,7 @@ import type {
   LatheDimensions,
   BevelDimensions,
   SpringDimensions,
+  ExtrudeDimensions,
 } from "./types";
 
 /**
@@ -145,6 +146,29 @@ export function buildSpringGeometry(dim: SpringDimensions): THREE.BufferGeometry
   return new THREE.TubeGeometry(path, tubularSegments, wireRadius, 8, false);
 }
 
+export function buildExtrudeGeometry(dim: ExtrudeDimensions): THREE.BufferGeometry {
+  const profile = Array.isArray(dim.profile) ? dim.profile : [];
+  const height = Number.isFinite(dim.height) && dim.height > 0 ? dim.height : 0.1;
+  const shape = new THREE.Shape();
+
+  if (profile.length >= 3) {
+    // Map [x, z] in XZ plane to (x, -z) in XY so rotateX(-PI/2) places points at (x, 0..height, z)
+    shape.moveTo(profile[0][0], -profile[0][1]);
+    for (let i = 1; i < profile.length; i++) {
+      shape.lineTo(profile[i][0], -profile[i][1]);
+    }
+    shape.closePath();
+  }
+
+  const geo = new THREE.ExtrudeGeometry(shape, {
+    depth: height,
+    bevelEnabled: false,
+    steps: 1,
+  });
+  geo.rotateX(-Math.PI / 2);
+  return geo;
+}
+
 /**
  * Dispatch table mapping each primitive type to its geometry builder function.
  */
@@ -154,6 +178,7 @@ export const PRIMITIVE_BUILDERS: Record<ScenePrimitiveType, (dimensions: any) =>
   lathe: (d) => buildLatheGeometry(d as LatheDimensions),
   bevel: (d) => buildBevelGeometry(d as BevelDimensions),
   spring: (d) => buildSpringGeometry(d as SpringDimensions),
+  extrude: (d) => buildExtrudeGeometry(d as ExtrudeDimensions),
 };
 
 function clampToTableBound(value: number, bound: { min: number; max: number }): number {
@@ -392,6 +417,44 @@ export function buildSpring(
 }
 
 /**
+ * Dedicated builder for extrude primitives (2D closed polygon in XZ extruded along +Y).
+ * Enforces height against canonical PRIMITIVE_BOUNDS.
+ * Returns a THREE.Mesh that passes registerMesh.
+ */
+export function buildExtrude(
+  input: ExtrudeDimensions | ScenePart,
+  customMaterial?: THREE.Material
+): THREE.Mesh {
+  const part = "primitive" in input ? (input as ScenePart) : undefined;
+  const dim = part ? (part.dimensions as ExtrudeDimensions) : (input as ExtrudeDimensions);
+  const bounds = PRIMITIVE_BOUNDS.extrude;
+
+  const height = clampToTableBound(dim.height, bounds.height);
+  const profile = Array.isArray(dim.profile) ? dim.profile : [];
+
+  const geometry = buildExtrudeGeometry({ profile, height });
+  let material = customMaterial;
+  if (!material) {
+    const hex = part ? (REAL_TONES[part.color] ?? REAL_TONES.grey) : REAL_TONES.grey;
+    const { roughness, metalness } = getMaterialParams(part ? part.material : "steel");
+    material = new THREE.MeshStandardMaterial({ color: hex, roughness, metalness });
+  }
+
+  const mesh = new THREE.Mesh(geometry, material);
+  if (part) {
+    mesh.position.set(part.position.x, part.position.y, part.position.z);
+    mesh.rotation.set(
+      THREE.MathUtils.degToRad(part.rotation.x),
+      THREE.MathUtils.degToRad(part.rotation.y),
+      THREE.MathUtils.degToRad(part.rotation.z)
+    );
+  }
+  mesh.castShadow = true;
+  mesh.receiveShadow = true;
+  return mesh;
+}
+
+/**
  * Dispatch table mapping primitive types to dedicated mesh builder functions.
  */
 export const PRIMITIVE_PART_BUILDERS: Record<
@@ -403,6 +466,7 @@ export const PRIMITIVE_PART_BUILDERS: Record<
   lathe: buildLathe,
   bevel: buildBevel,
   spring: buildSpring,
+  extrude: buildExtrude,
 };
 
 export interface SceneModelResult {
