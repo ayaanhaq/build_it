@@ -13,6 +13,7 @@ import {
   PRIMITIVE_BOUNDS,
   VALID_PRIMITIVES,
   type DimensionBound,
+  type ValidationTimingStats,
 } from "./sceneValidator.ts";
 import {
   convertPrimitiveBoundsToViewerUnits,
@@ -24,6 +25,8 @@ export interface ModelStreamMetadata {
   finishReason?: string;
   streamError?: string;
   maxTokens?: number;
+  inputTokens?: number;
+  outputTokens?: number;
 }
 
 export interface ModelGenerateOptions {
@@ -712,23 +715,91 @@ export interface GenerateSceneOptions {
   ) => void;
 }
 
+export interface ModelRequestTiming {
+  requestIndex: number;
+  kind: "initial" | "step_retry" | "continuation";
+  stepNumber?: number;
+  maxTokens?: number;
+  timeToFirstTokenMs: number | null;
+  totalTimeMs: number;
+  wallTimeMs: number;
+  finishReason?: string;
+  inputTokens: number | null;
+  outputTokens: number | null;
+}
+
+export interface RetryTiming {
+  stepNumber: number;
+  kind: "step_retry" | "incomplete_stream" | "continuation";
+  attempt: number;
+  reasons: string[];
+  modelRequestIndex?: number;
+  modelTimeMs: number;
+  timeToFirstTokenMs: number | null;
+  checkerTimeMs: number;
+  fitCheckTimeMs: number;
+  solverTimeMs: number;
+  totalTimeMs: number;
+  inputTokens: number | null;
+  outputTokens: number | null;
+}
+
+export interface StepTiming {
+  stepNumber: number;
+  modelTimeMs: number;
+  timeToFirstTokenMs: number | null;
+  retries: number;
+  retryReasons: string[];
+  retryTimeMs: number;
+  checkerTimeMs: number;
+  fitCheckTimeMs: number;
+  solverTimeMs: number;
+  totalTimeMs: number;
+  requestIndices: number[];
+  inputTokens: number | null;
+  outputTokens: number | null;
+  sharedStreamOutputTokens: number | null;
+}
+
+export interface PipelineTimingSummary {
+  totalTimeMs: number;
+  totalModelTimeMs: number;
+  totalRetryTimeMs: number;
+  totalCheckerTimeMs: number;
+  totalFitCheckTimeMs: number;
+  totalSolverTimeMs: number;
+  totalInputTokens: number | null;
+  totalOutputTokens: number | null;
+  dominantPhase: "model" | "retries" | "checker_fit_solver";
+  modelRequests: ModelRequestTiming[];
+  retries: RetryTiming[];
+  steps: StepTiming[];
+}
+
 export interface GenerateSceneResult {
   success: boolean;
   steps: SceneStep[];
   error?: string;
   retriesLogged: LoggedRetry[];
+  timing?: PipelineTimingSummary;
+}
+
+function roundMs(value: number): number {
+  return Math.round(value * 1000) / 1000;
 }
 
 /**
  * Coordinates generation of assembly steps from a model client.
  * Validates each step incrementally, emits valid/invalid events,
- * and triggers targeted retries with exact validation errors up to maxRetriesPerStep.
+ * triggers targeted retries with exact validation errors up to maxRetriesPerStep,
+ * and collects per-request, per-retry, per-step, and checker/fit/solver timing telemetry.
  */
 export async function generateScene(
   request: string,
   client: ModelClient,
   options: GenerateSceneOptions = {}
 ): Promise<GenerateSceneResult> {
+  const runStartMs = performance.now();
   const maxRetries = options.maxRetriesPerStep ?? DEFAULT_MAX_RETRIES_PER_STEP;
   const primitiveTable = options.primitiveTable ?? PRIMITIVE_BOUNDS;
   const validationBounds = convertPrimitiveBoundsToViewerUnits(primitiveTable);
@@ -741,6 +812,268 @@ export async function generateScene(
   const seenPartIds = new Set<string>();
   const completedStepNumbers = new Set<number>();
 
+  const modelRequests: ModelRequestTiming[] = [];
+  const retriesTiming: RetryTiming[] = [];
+  const extraValidationTiming: ValidationTimingStats = {
+    checkerMs: 0,
+    fitCheckMs: 0,
+    solverMs: 0,
+  };
+
+  interface StepTimingAcc {
+    stepNumber: number;
+    modelTimeMs: number;
+    timeToFirstTokenMs: number | null;
+    retries: number;
+    retryReasons: string[];
+    retryTimeMs: number;
+    checkerTimeMs: number;
+    fitCheckTimeMs: number;
+    solverTimeMs: number;
+    totalTimeMs: number;
+    requestIndices: Set<number>;
+  }
+  const stepTimingMap = new Map<number, StepTimingAcc>();
+  const stepsByRequest = new Map<number, Set<number>>();
+
+  const getOrCreateStepAcc = (stepNumber: number): StepTimingAcc => {
+    let acc = stepTimingMap.get(stepNumber);
+    if (!acc) {
+      acc = {
+        stepNumber,
+        modelTimeMs: 0,
+        timeToFirstTokenMs: null,
+        retries: 0,
+        retryReasons: [],
+        retryTimeMs: 0,
+        checkerTimeMs: 0,
+        fitCheckTimeMs: 0,
+        solverTimeMs: 0,
+        totalTimeMs: 0,
+        requestIndices: new Set<number>(),
+      };
+      stepTimingMap.set(stepNumber, acc);
+    }
+    return acc;
+  };
+
+  const linkStepToRequest = (stepNumber: number, requestIndex: number): void => {
+    getOrCreateStepAcc(stepNumber).requestIndices.add(requestIndex);
+    let set = stepsByRequest.get(requestIndex);
+    if (!set) {
+      set = new Set<number>();
+      stepsByRequest.set(requestIndex, set);
+    }
+    set.add(stepNumber);
+  };
+
+  const createInstrumentedStream = (
+    kind: ModelRequestTiming["kind"],
+    stepNumber: number | undefined,
+    promptText: string,
+    genOptions: ModelGenerateOptions
+  ) => {
+    const requestIndex = modelRequests.length;
+    const reqStartMs = performance.now();
+    const record: ModelRequestTiming = {
+      requestIndex,
+      kind,
+      ...(stepNumber !== undefined ? { stepNumber } : {}),
+      ...(genOptions.maxTokens !== undefined ? { maxTokens: genOptions.maxTokens } : {}),
+      timeToFirstTokenMs: null,
+      totalTimeMs: 0,
+      wallTimeMs: 0,
+      inputTokens: null,
+      outputTokens: null,
+    };
+    modelRequests.push(record);
+
+    let activeModelMs = 0;
+    let segmentModelMs = 0;
+    let sawFirstChunkEver = false;
+    let segmentSawFirstChunk = false;
+
+    const capturedOptions: ModelGenerateOptions = {
+      ...genOptions,
+      onMetadata: (meta) => {
+        if (meta.finishReason !== undefined) {
+          record.finishReason = meta.finishReason;
+        }
+        if (meta.maxTokens !== undefined) {
+          record.maxTokens = meta.maxTokens;
+        }
+        if (typeof meta.inputTokens === "number" && Number.isFinite(meta.inputTokens)) {
+          record.inputTokens = meta.inputTokens;
+        }
+        if (typeof meta.outputTokens === "number" && Number.isFinite(meta.outputTokens)) {
+          record.outputTokens = meta.outputTokens;
+        }
+        genOptions.onMetadata?.(meta);
+      },
+    };
+
+    const rawStream = client.generateStream(promptText, capturedOptions);
+
+    async function* measuredGenerator(): AsyncGenerator<string, void, unknown> {
+      const asyncIterFn = (rawStream as AsyncIterable<string>)[Symbol.asyncIterator];
+      const iterator: AsyncIterator<string> | Iterator<string> = asyncIterFn
+        ? asyncIterFn.call(rawStream)
+        : (rawStream as Iterable<string>)[Symbol.iterator]();
+      try {
+        while (true) {
+          const t0 = performance.now();
+          const next = await Promise.resolve(iterator.next());
+          const dt = performance.now() - t0;
+          activeModelMs += dt;
+          segmentModelMs += dt;
+
+          if (next.done) {
+            break;
+          }
+          if (
+            !sawFirstChunkEver &&
+            typeof next.value === "string" &&
+            next.value.length > 0
+          ) {
+            sawFirstChunkEver = true;
+            segmentSawFirstChunk = true;
+            record.timeToFirstTokenMs = roundMs(performance.now() - reqStartMs);
+          }
+          yield next.value;
+        }
+      } finally {
+        record.totalTimeMs = roundMs(activeModelMs);
+        record.wallTimeMs = roundMs(performance.now() - reqStartMs);
+      }
+    }
+
+    return {
+      requestIndex,
+      record,
+      stream: measuredGenerator(),
+      consumeSegment: () => {
+        const ms = segmentModelMs;
+        const hadFirst = segmentSawFirstChunk;
+        segmentModelMs = 0;
+        segmentSawFirstChunk = false;
+        return { ms, hadFirst };
+      },
+    };
+  };
+
+  const finalizeTiming = (): PipelineTimingSummary => {
+    const totalTimeMs = roundMs(performance.now() - runStartMs);
+    const totalModelTimeMs = roundMs(
+      modelRequests.reduce((sum, r) => sum + r.totalTimeMs, 0)
+    );
+    const totalRetryTimeMs = roundMs(
+      retriesTiming.reduce((sum, r) => sum + r.totalTimeMs, 0)
+    );
+    const retryModelOnlyMs = retriesTiming.reduce((sum, r) => sum + r.modelTimeMs, 0);
+
+    let stepCheckerSum = 0;
+    let stepFitSum = 0;
+    let stepSolverSum = 0;
+    for (const acc of stepTimingMap.values()) {
+      stepCheckerSum += acc.checkerTimeMs;
+      stepFitSum += acc.fitCheckTimeMs;
+      stepSolverSum += acc.solverTimeMs;
+    }
+    const totalCheckerTimeMs = roundMs(stepCheckerSum + extraValidationTiming.checkerMs);
+    const totalFitCheckTimeMs = roundMs(stepFitSum + extraValidationTiming.fitCheckMs);
+    const totalSolverTimeMs = roundMs(stepSolverSum + extraValidationTiming.solverMs);
+
+    let hasAnyInputTokens = false;
+    let inputTokenSum = 0;
+    let hasAnyOutputTokens = false;
+    let outputTokenSum = 0;
+    for (const req of modelRequests) {
+      if (req.inputTokens !== null) {
+        hasAnyInputTokens = true;
+        inputTokenSum += req.inputTokens;
+      }
+      if (req.outputTokens !== null) {
+        hasAnyOutputTokens = true;
+        outputTokenSum += req.outputTokens;
+      }
+    }
+
+    const steps: StepTiming[] = Array.from(stepTimingMap.values())
+      .sort((a, b) => a.stepNumber - b.stepNumber)
+      .map((acc) => {
+        const reqIndices = Array.from(acc.requestIndices).sort((a, b) => a - b);
+        let dedicatedIn = 0;
+        let hasDedicatedIn = false;
+        let dedicatedOut = 0;
+        let hasDedicatedOut = false;
+        let sharedOut = 0;
+        let hasSharedOut = false;
+
+        for (const reqIdx of reqIndices) {
+          const req = modelRequests[reqIdx];
+          if (!req) continue;
+          const stepCountInReq = stepsByRequest.get(reqIdx)?.size ?? 1;
+          if (stepCountInReq <= 1) {
+            if (req.inputTokens !== null) {
+              hasDedicatedIn = true;
+              dedicatedIn += req.inputTokens;
+            }
+            if (req.outputTokens !== null) {
+              hasDedicatedOut = true;
+              dedicatedOut += req.outputTokens;
+            }
+          } else if (req.outputTokens !== null) {
+            hasSharedOut = true;
+            sharedOut += req.outputTokens;
+          }
+        }
+
+        const uniqueReasons = Array.from(new Set(acc.retryReasons));
+        return {
+          stepNumber: acc.stepNumber,
+          modelTimeMs: roundMs(acc.modelTimeMs),
+          timeToFirstTokenMs: acc.timeToFirstTokenMs,
+          retries: acc.retries,
+          retryReasons: uniqueReasons,
+          retryTimeMs: roundMs(acc.retryTimeMs),
+          checkerTimeMs: roundMs(acc.checkerTimeMs),
+          fitCheckTimeMs: roundMs(acc.fitCheckTimeMs),
+          solverTimeMs: roundMs(acc.solverTimeMs),
+          totalTimeMs: roundMs(acc.totalTimeMs),
+          requestIndices: reqIndices,
+          inputTokens: hasDedicatedIn ? dedicatedIn : null,
+          outputTokens: hasDedicatedOut ? dedicatedOut : null,
+          sharedStreamOutputTokens: hasSharedOut ? sharedOut : null,
+        };
+      });
+
+    const initialModelOnlyMs = Math.max(0, totalModelTimeMs - retryModelOnlyMs);
+    const ourCodeMs = totalCheckerTimeMs + totalFitCheckTimeMs + totalSolverTimeMs;
+    const dominantPhase: PipelineTimingSummary["dominantPhase"] =
+      totalRetryTimeMs > 0 &&
+      totalRetryTimeMs >= initialModelOnlyMs &&
+      totalRetryTimeMs > ourCodeMs
+        ? "retries"
+        : totalModelTimeMs >= ourCodeMs
+          ? "model"
+          : "checker_fit_solver";
+
+    return {
+      totalTimeMs,
+      totalModelTimeMs,
+      totalRetryTimeMs,
+      totalCheckerTimeMs,
+      totalFitCheckTimeMs,
+      totalSolverTimeMs,
+      totalInputTokens: hasAnyInputTokens ? inputTokenSum : null,
+      totalOutputTokens: hasAnyOutputTokens ? outputTokenSum : null,
+      dominantPhase,
+      modelRequests,
+      retries: retriesTiming,
+      steps,
+    };
+  };
+
   const getPriorStepsFor = (stepObj: SceneStep | undefined): SceneStep[] => {
     const stepNum =
       stepObj && typeof stepObj.stepNumber === "number" && Number.isFinite(stepObj.stepNumber)
@@ -749,7 +1082,10 @@ export async function generateScene(
     return validSteps.filter((s) => s.stepNumber < stepNum);
   };
 
-  const getStepValidationContext = (stepObj: SceneStep) => {
+  const getStepValidationContext = (
+    stepObj: SceneStep,
+    timing?: ValidationTimingStats
+  ) => {
     const priorSteps = getPriorStepsFor(stepObj);
     const priorParts = priorSteps.flatMap((s) =>
       Array.isArray(s.parts) ? s.parts : []
@@ -760,14 +1096,17 @@ export async function generateScene(
       isBaseStep: priorParts.length === 0,
       primitiveTable: validationBounds,
       unitLabel: "cm",
+      timing,
     };
   };
 
   // Model input dimensions (and optional step-1 base positions) are in millimeters;
   // divide once by MM_PER_VIEWER_UNIT (10), solve any `attach` faces into viewer positions,
   // and clamp cameraPreset.distance against cumulative visible steps.
-  const normalizeParsedStep = (rawStep: SceneStep): SceneStep =>
-    normalizeStepToViewerUnits(rawStep, getPriorStepsFor(rawStep));
+  const normalizeParsedStep = (
+    rawStep: SceneStep,
+    timing?: ValidationTimingStats
+  ): SceneStep => normalizeStepToViewerUnits(rawStep, getPriorStepsFor(rawStep), timing);
 
   const initialPrompt = buildPrompt(request, schema, primitiveTable, paletteNames);
   let initialMaxTokens = DEFAULT_INITIAL_MAX_TOKENS;
@@ -785,20 +1124,24 @@ export async function generateScene(
   };
 
   const consumeStream = async (
+    kind: ModelRequestTiming["kind"],
     promptText: string,
     maxTokensForStream: number,
     replaceStepNumbers?: Set<number>
   ): Promise<
-    | { status: "ok" }
-    | { status: "incomplete_stream"; reason: string }
+    | { status: "ok"; requestIndex: number }
+    | { status: "incomplete_stream"; reason: string; requestIndex: number; segmentMs: number; ttftMs: number | null }
     | { status: "failed"; result: GenerateSceneResult }
   > => {
+    const instrumented = createInstrumentedStream(
+      kind,
+      undefined,
+      promptText,
+      { maxTokens: maxTokensForStream }
+    );
     try {
-      const stream = client.generateStream(promptText, {
-        maxTokens: maxTokensForStream,
-      });
-
-      for await (const item of parseStreamedSteps(stream)) {
+      for await (const item of parseStreamedSteps(instrumented.stream)) {
+        const seg = instrumented.consumeSegment();
         const isReplacement =
           item.step &&
           typeof item.step.stepNumber === "number" &&
@@ -809,15 +1152,27 @@ export async function generateScene(
           completedStepNumbers.has(item.step.stepNumber) &&
           !isReplacement
         ) {
+          const existingAcc = getOrCreateStepAcc(item.step.stepNumber);
+          existingAcc.modelTimeMs += seg.ms;
+          existingAcc.totalTimeMs += seg.ms;
+          linkStepToRequest(item.step.stepNumber, instrumented.requestIndex);
           continue;
         }
 
         if (item.error && isUnclosedJsonErrorMessage(item.error)) {
-          return { status: "incomplete_stream", reason: item.error };
+          return {
+            status: "incomplete_stream",
+            reason: item.error,
+            requestIndex: instrumented.requestIndex,
+            segmentMs: seg.ms,
+            ttftMs: instrumented.record.timeToFirstTokenMs,
+          };
         }
 
+        const segStats: ValidationTimingStats = { checkerMs: 0, fitCheckMs: 0, solverMs: 0 };
+        const valStartMs = performance.now();
         let stepToValidate = item.step
-          ? normalizeParsedStep(item.step)
+          ? normalizeParsedStep(item.step, segStats)
           : undefined;
         let isValid = false;
         let validationErrors: string[] = [];
@@ -827,7 +1182,7 @@ export async function generateScene(
         } else if (stepToValidate) {
           validationErrors = validateStep(
             stepToValidate,
-            getStepValidationContext(stepToValidate)
+            getStepValidationContext(stepToValidate, segStats)
           );
           if (
             isReplacement &&
@@ -842,6 +1197,25 @@ export async function generateScene(
             recordValidStep(stepToValidate, replaceStepNumbers);
           }
         }
+        const jsWallMs = performance.now() - valStartMs;
+        if (item.error) {
+          segStats.checkerMs += jsWallMs;
+        }
+
+        const targetStepNum =
+          stepToValidate && typeof stepToValidate.stepNumber === "number"
+            ? stepToValidate.stepNumber
+            : validSteps.length + 1;
+        const stepAcc = getOrCreateStepAcc(targetStepNum);
+        stepAcc.modelTimeMs += seg.ms;
+        stepAcc.checkerTimeMs += segStats.checkerMs;
+        stepAcc.fitCheckTimeMs += segStats.fitCheckMs;
+        stepAcc.solverTimeMs += segStats.solverMs;
+        stepAcc.totalTimeMs += seg.ms + jsWallMs;
+        if (seg.hadFirst && stepAcc.timeToFirstTokenMs === null) {
+          stepAcc.timeToFirstTokenMs = instrumented.record.timeToFirstTokenMs;
+        }
+        linkStepToRequest(targetStepNum, instrumented.requestIndex);
 
         if (!isValid) {
           options.onStep?.(stepToValidate, "invalid", validationErrors);
@@ -849,10 +1223,6 @@ export async function generateScene(
           let attempt = 0;
           let resolved = false;
           let stepRetryMaxTokens = maxTokensForStream;
-          const targetStepNum =
-            stepToValidate && typeof stepToValidate.stepNumber === "number"
-              ? stepToValidate.stepNumber
-              : validSteps.length + 1;
           const targetStepTitle =
             stepToValidate &&
             typeof stepToValidate.title === "string" &&
@@ -865,6 +1235,8 @@ export async function generateScene(
 
           while (attempt < maxRetries) {
             attempt++;
+            const retryStartMs = performance.now();
+            const reasonsForAttempt = [...validationErrors];
 
             const retryPrompt =
               useSameRetryPrompt && lastRetryPrompt
@@ -884,30 +1256,36 @@ export async function generateScene(
             retriesLogged.push({
               stepNumber: targetStepNum,
               attempt,
-              errors: [...validationErrors],
+              errors: reasonsForAttempt,
               retryPrompt,
             });
 
-            options.onRetry?.(targetStepNum, attempt, validationErrors, retryPrompt);
+            options.onRetry?.(targetStepNum, attempt, reasonsForAttempt, retryPrompt);
+
+            const retryStats: ValidationTimingStats = { checkerMs: 0, fitCheckMs: 0, solverMs: 0 };
+            const retryInstr = createInstrumentedStream(
+              "step_retry",
+              targetStepNum,
+              retryPrompt,
+              {
+                maxTokens: stepRetryMaxTokens,
+                responseFormat: retryResponseFormat,
+              }
+            );
 
             let retriedStep: SceneStep | undefined = undefined;
             let retryError: string | undefined = undefined;
             let retryIncomplete = false;
 
             try {
-              for await (const retryItem of parseStreamedSteps(
-                client.generateStream(retryPrompt, {
-                  maxTokens: stepRetryMaxTokens,
-                  responseFormat: retryResponseFormat,
-                })
-              )) {
+              for await (const retryItem of parseStreamedSteps(retryInstr.stream)) {
                 if (retryItem.error) {
                   retryError = retryItem.error;
                   if (isUnclosedJsonErrorMessage(retryItem.error)) {
                     retryIncomplete = true;
                   }
                 } else if (retryItem.step) {
-                  retriedStep = normalizeParsedStep(retryItem.step);
+                  retriedStep = normalizeParsedStep(retryItem.step, retryStats);
                   break;
                 }
               }
@@ -931,42 +1309,74 @@ export async function generateScene(
                 stepRetryMaxTokens * 2
               );
               useSameRetryPrompt = true;
-              continue;
-            }
-
-            if (retryError && !retriedStep) {
+            } else if (retryError && !retriedStep) {
               validationErrors = [retryError];
               options.onStep?.(undefined, "invalid", validationErrors);
             } else if (retriedStep) {
               stepToValidate = retriedStep;
+              const shapeCheckStart = performance.now();
               const shapeErrors = validateRetryStepShape(retriedStep);
               if (shapeErrors.length > 0) {
+                retryStats.checkerMs += performance.now() - shapeCheckStart;
                 validationErrors = shapeErrors;
                 options.onStep?.(retriedStep, "invalid", validationErrors);
-                continue;
-              }
-              validationErrors = validateStep(
-                retriedStep,
-                getStepValidationContext(retriedStep)
-              );
-              if (
-                isReplacement &&
-                (!Array.isArray(retriedStep.parts) || retriedStep.parts.length === 0)
-              ) {
-                validationErrors.push(
-                  `Step ${retriedStep.stepNumber} must add at least one part (parts cannot be empty after step 1).`
-                );
-              }
-              if (validationErrors.length === 0) {
-                resolved = true;
-                recordValidStep(retriedStep, replaceStepNumbers);
-                break;
               } else {
-                options.onStep?.(retriedStep, "invalid", validationErrors);
+                validationErrors = validateStep(
+                  retriedStep,
+                  getStepValidationContext(retriedStep, retryStats)
+                );
+                if (
+                  isReplacement &&
+                  (!Array.isArray(retriedStep.parts) || retriedStep.parts.length === 0)
+                ) {
+                  validationErrors.push(
+                    `Step ${retriedStep.stepNumber} must add at least one part (parts cannot be empty after step 1).`
+                  );
+                }
+                if (validationErrors.length === 0) {
+                  resolved = true;
+                  recordValidStep(retriedStep, replaceStepNumbers);
+                } else {
+                  options.onStep?.(retriedStep, "invalid", validationErrors);
+                }
               }
             } else {
               validationErrors = ["Retry produced an empty response."];
               options.onStep?.(undefined, "invalid", validationErrors);
+            }
+
+            const retryTotalMs = roundMs(performance.now() - retryStartMs);
+            retriesTiming.push({
+              stepNumber: targetStepNum,
+              kind: "step_retry",
+              attempt,
+              reasons: reasonsForAttempt,
+              modelRequestIndex: retryInstr.requestIndex,
+              modelTimeMs: retryInstr.record.totalTimeMs,
+              timeToFirstTokenMs: retryInstr.record.timeToFirstTokenMs,
+              checkerTimeMs: roundMs(retryStats.checkerMs),
+              fitCheckTimeMs: roundMs(retryStats.fitCheckMs),
+              solverTimeMs: roundMs(retryStats.solverMs),
+              totalTimeMs: retryTotalMs,
+              inputTokens: retryInstr.record.inputTokens,
+              outputTokens: retryInstr.record.outputTokens,
+            });
+
+            stepAcc.retries += 1;
+            stepAcc.retryReasons.push(...reasonsForAttempt);
+            stepAcc.retryTimeMs += retryTotalMs;
+            stepAcc.modelTimeMs += retryInstr.record.totalTimeMs;
+            stepAcc.checkerTimeMs += retryStats.checkerMs;
+            stepAcc.fitCheckTimeMs += retryStats.fitCheckMs;
+            stepAcc.solverTimeMs += retryStats.solverMs;
+            stepAcc.totalTimeMs += retryTotalMs;
+            if (stepAcc.timeToFirstTokenMs === null) {
+              stepAcc.timeToFirstTokenMs = retryInstr.record.timeToFirstTokenMs;
+            }
+            linkStepToRequest(targetStepNum, retryInstr.requestIndex);
+
+            if (resolved) {
+              break;
             }
           }
 
@@ -978,18 +1388,30 @@ export async function generateScene(
                 steps: validSteps,
                 error: `Step ${targetStepNum} failed validation after ${maxRetries} retries: ${validationErrors.join("; ")}`,
                 retriesLogged,
+                timing: finalizeTiming(),
               },
             };
           }
         }
       }
-      return { status: "ok" };
+      const tailSeg = instrumented.consumeSegment();
+      if (tailSeg.ms > 0 && validSteps.length > 0) {
+        const lastStepNum = validSteps[validSteps.length - 1].stepNumber;
+        const lastAcc = getOrCreateStepAcc(lastStepNum);
+        lastAcc.modelTimeMs += tailSeg.ms;
+        lastAcc.totalTimeMs += tailSeg.ms;
+      }
+      return { status: "ok", requestIndex: instrumented.requestIndex };
     } catch (streamErr: unknown) {
       if (isIncompleteOutputError(streamErr)) {
+        const seg = instrumented.consumeSegment();
         return {
           status: "incomplete_stream",
           reason:
             streamErr instanceof Error ? streamErr.message : "incomplete_output",
+          requestIndex: instrumented.requestIndex,
+          segmentMs: seg.ms,
+          ttftMs: instrumented.record.timeToFirstTokenMs,
         };
       }
       throw streamErr;
@@ -997,7 +1419,8 @@ export async function generateScene(
   };
 
   for (let streamAttempt = 0; streamAttempt <= maxRetries; streamAttempt++) {
-    const outcome = await consumeStream(initialPrompt, initialMaxTokens);
+    const streamAttemptStartMs = performance.now();
+    const outcome = await consumeStream("initial", initialPrompt, initialMaxTokens);
     if (outcome.status === "failed") {
       return outcome.result;
     }
@@ -1008,14 +1431,41 @@ export async function generateScene(
     const nextStepNum = validSteps.length + 1;
     options.onStep?.(undefined, "invalid", [outcome.reason]);
 
+    const stepAcc = getOrCreateStepAcc(nextStepNum);
+    stepAcc.modelTimeMs += outcome.segmentMs;
+    stepAcc.totalTimeMs += outcome.segmentMs;
+    linkStepToRequest(nextStepNum, outcome.requestIndex);
+
     if (streamAttempt >= maxRetries) {
       return {
         success: false,
         steps: validSteps,
         error: `Step ${nextStepNum} failed with incomplete_output after ${maxRetries} retries: ${outcome.reason}`,
         retriesLogged,
+        timing: finalizeTiming(),
       };
     }
+
+    const attemptElapsedMs = roundMs(performance.now() - streamAttemptStartMs);
+    retriesTiming.push({
+      stepNumber: nextStepNum,
+      kind: "incomplete_stream",
+      attempt: streamAttempt + 1,
+      reasons: [outcome.reason],
+      modelRequestIndex: outcome.requestIndex,
+      modelTimeMs: roundMs(outcome.segmentMs),
+      timeToFirstTokenMs: outcome.ttftMs,
+      checkerTimeMs: 0,
+      fitCheckTimeMs: 0,
+      solverTimeMs: 0,
+      totalTimeMs: attemptElapsedMs,
+      inputTokens: modelRequests[outcome.requestIndex]?.inputTokens ?? null,
+      outputTokens: modelRequests[outcome.requestIndex]?.outputTokens ?? null,
+    });
+    stepAcc.retries += 1;
+    stepAcc.retryReasons.push(outcome.reason);
+    stepAcc.retryTimeMs += attemptElapsedMs;
+    stepAcc.totalTimeMs += attemptElapsedMs;
 
     initialMaxTokens = Math.min(MAX_COMPLETION_TOKENS_CAP, initialMaxTokens * 2);
     retriesLogged.push({
@@ -1029,7 +1479,9 @@ export async function generateScene(
 
   // Retry missing or empty assembly steps if completeness checks report issues
   for (let contAttempt = 1; contAttempt <= maxRetries && validSteps.length > 0; contAttempt++) {
+    const checkStartMs = performance.now();
     const completenessErrors = checkSceneCompleteness({ steps: validSteps });
+    extraValidationTiming.checkerMs += performance.now() - checkStartMs;
     if (completenessErrors.length === 0) {
       break;
     }
@@ -1059,14 +1511,63 @@ export async function generateScene(
 
     const replaceStepSet =
       emptyStepNumbers.length > 0 ? new Set<number>(emptyStepNumbers) : undefined;
+    const contStartMs = performance.now();
+    const preContSteps = new Map<number, { retries: number; totalMs: number; checkerMs: number; fitMs: number; solverMs: number; modelMs: number }>();
+    for (const [sn, acc] of stepTimingMap.entries()) {
+      preContSteps.set(sn, {
+        retries: acc.retries,
+        totalMs: acc.totalTimeMs,
+        checkerMs: acc.checkerTimeMs,
+        fitMs: acc.fitCheckTimeMs,
+        solverMs: acc.solverTimeMs,
+        modelMs: acc.modelTimeMs,
+      });
+    }
+
     const contOutcome = await consumeStream(
+      "continuation",
       continuationPrompt,
       initialMaxTokens,
       replaceStepSet
     );
+    const contTotalMs = roundMs(performance.now() - contStartMs);
     if (contOutcome.status === "failed") {
       return contOutcome.result;
     }
+
+    const contReqIdx = contOutcome.requestIndex;
+    const contReq = modelRequests[contReqIdx];
+    let contCheckerDelta = 0;
+    let contFitDelta = 0;
+    let contSolverDelta = 0;
+    for (const [sn, acc] of stepTimingMap.entries()) {
+      const prev = preContSteps.get(sn);
+      contCheckerDelta += acc.checkerTimeMs - (prev?.checkerMs ?? 0);
+      contFitDelta += acc.fitCheckTimeMs - (prev?.fitMs ?? 0);
+      contSolverDelta += acc.solverTimeMs - (prev?.solverMs ?? 0);
+    }
+
+    retriesTiming.push({
+      stepNumber: nextStepNum,
+      kind: "continuation",
+      attempt: contAttempt,
+      reasons: [...completenessErrors],
+      modelRequestIndex: contReqIdx,
+      modelTimeMs: contReq?.totalTimeMs ?? 0,
+      timeToFirstTokenMs: contReq?.timeToFirstTokenMs ?? null,
+      checkerTimeMs: roundMs(contCheckerDelta),
+      fitCheckTimeMs: roundMs(contFitDelta),
+      solverTimeMs: roundMs(contSolverDelta),
+      totalTimeMs: contTotalMs,
+      inputTokens: contReq?.inputTokens ?? null,
+      outputTokens: contReq?.outputTokens ?? null,
+    });
+
+    const targetAcc = getOrCreateStepAcc(nextStepNum);
+    targetAcc.retries += 1;
+    targetAcc.retryReasons.push(...completenessErrors);
+    targetAcc.retryTimeMs += contTotalMs;
+
     if (contOutcome.status === "incomplete_stream") {
       initialMaxTokens = Math.min(MAX_COMPLETION_TOKENS_CAP, initialMaxTokens * 2);
     }
@@ -1075,7 +1576,7 @@ export async function generateScene(
   if (validSteps.length > 0) {
     const sceneErrors = validateScene(
       { schemaVersion: 1, steps: validSteps },
-      { primitiveTable: validationBounds, unitLabel: "cm" }
+      { primitiveTable: validationBounds, unitLabel: "cm", timing: extraValidationTiming }
     );
     if (sceneErrors.length > 0) {
       return {
@@ -1083,6 +1584,7 @@ export async function generateScene(
         steps: validSteps,
         error: sceneErrors.join("; "),
         retriesLogged,
+        timing: finalizeTiming(),
       };
     }
   }
@@ -1091,5 +1593,6 @@ export async function generateScene(
     success: true,
     steps: validSteps,
     retriesLogged,
+    timing: finalizeTiming(),
   };
 }

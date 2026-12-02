@@ -12,6 +12,7 @@ import {
   FakeModelClient,
   type GenerateSceneOptions,
   type GenerateSceneResult,
+  type PipelineTimingSummary,
 } from "./generatePipeline.ts";
 import { getBuildScene } from "./builds.ts";
 import type { Scene, SceneStep } from "./types.ts";
@@ -48,7 +49,7 @@ export function isStreamingGenerationEnabled(
 
 export type ServerSseEvent =
   | { type: "step"; step: SceneStep }
-  | { type: "done"; complete: boolean; stepCount: number }
+  | { type: "done"; complete: boolean; stepCount: number; timing?: PipelineTimingSummary }
   | { type: "error"; message: string; complete: boolean; stepCount: number };
 
 export interface StreamViewerLike {
@@ -142,6 +143,7 @@ export function parseServerSseBlock(block: string): ServerSseEvent | null {
       type: "done",
       complete: Boolean(parsed?.complete ?? true),
       stepCount: typeof parsed?.stepCount === "number" ? parsed.stepCount : 0,
+      ...(parsed?.timing !== undefined ? { timing: parsed.timing as PipelineTimingSummary } : {}),
     };
   }
 

@@ -786,10 +786,20 @@ export function checkSceneFit(
   return errors;
 }
 
+export interface ValidationTimingStats {
+  checkerMs: number;
+  fitCheckMs: number;
+  solverMs: number;
+}
+
 /**
  * Context provided when validating a single SceneStep.
  */
 export interface StepValidationContext {
+  /**
+   * Optional mutable timing accumulator for checker, fit check, and solver durations.
+   */
+  timing?: ValidationTimingStats;
   /**
    * Set of part IDs already defined in earlier steps of the build.
    * Duplicate IDs will be flagged against this set, and valid parts from this step will be added.
@@ -843,9 +853,15 @@ export function validateStep(
   data: unknown,
   context: StepValidationContext = {}
 ): string[] {
+  const stepStartMs = context.timing ? performance.now() : 0;
+  let stepSolverMs = 0;
+  let stepFitCheckMs = 0;
   const errors: string[] = [];
 
   if (!data || typeof data !== "object") {
+    if (context.timing) {
+      context.timing.checkerMs += performance.now() - stepStartMs;
+    }
     return ["Step must be a valid JSON object."];
   }
 
@@ -951,9 +967,14 @@ export function validateStep(
 
   // Solve attachments and run fit checks against prior parts
   const priorParts = context.priorParts ?? [];
+  const solveStartMs = context.timing ? performance.now() : 0;
   const solved = context.skipAttachmentSolve
     ? { steps: [step as SceneStep], errors: [] }
     : solveStepsAttachments([step as SceneStep], priorParts);
+  if (context.timing && !context.skipAttachmentSolve) {
+    stepSolverMs = performance.now() - solveStartMs;
+    context.timing.solverMs += stepSolverMs;
+  }
   for (const pe of solved.errors) {
     if (!attachSpecErrorIds.has(pe.partId)) {
       errors.push(pe.message);
@@ -967,6 +988,7 @@ export function validateStep(
       : context.priorParts !== undefined
         ? priorParts.length === 0 && currentStepNumber === 1
         : currentStepNumber === undefined || currentStepNumber === 1;
+  const fitStartMs = context.timing ? performance.now() : 0;
   errors.push(
     ...checkStepFit(solvedStep, priorParts, {
       isBaseStep,
@@ -974,6 +996,10 @@ export function validateStep(
       skipPartIds: attachSpecErrorIds,
     })
   );
+  if (context.timing) {
+    stepFitCheckMs = performance.now() - fitStartMs;
+    context.timing.fitCheckMs += stepFitCheckMs;
+  }
 
   // Check: Step-level vertex estimate cap
   const maxStepVertices = context.maxVerticesPerStep ?? MAX_VERTICES_PER_STEP;
@@ -994,12 +1020,18 @@ export function validateStep(
     context.onStepVertices(stepVertices);
   }
 
+  if (context.timing) {
+    const stepTotalMs = performance.now() - stepStartMs;
+    context.timing.checkerMs += Math.max(0, stepTotalMs - stepSolverMs - stepFitCheckMs);
+  }
+
   return errors;
 }
 
 export interface ValidateSceneOptions {
   primitiveTable?: Record<string, Record<string, DimensionBound>>;
   unitLabel?: string;
+  timing?: ValidationTimingStats;
 }
 
 /**
@@ -1014,9 +1046,16 @@ export function validateScene(
   data: unknown,
   options: ValidateSceneOptions = {}
 ): string[] {
+  const sceneStartMs = options.timing ? performance.now() : 0;
+  const preSolverMs = options.timing?.solverMs ?? 0;
+  const preFitCheckMs = options.timing?.fitCheckMs ?? 0;
+  const preCheckerMs = options.timing?.checkerMs ?? 0;
   const errors: string[] = [];
 
   if (!data || typeof data !== "object") {
+    if (options.timing) {
+      options.timing.checkerMs += performance.now() - sceneStartMs;
+    }
     return ["Scene must be a valid JSON object."];
   }
 
@@ -1032,6 +1071,9 @@ export function validateScene(
   // 2. Steps presence check
   if (!Array.isArray(scene.steps) || scene.steps.length === 0) {
     errors.push("Scene must contain at least one step in 'steps'.");
+    if (options.timing) {
+      options.timing.checkerMs += performance.now() - sceneStartMs;
+    }
     return errors;
   }
 
@@ -1075,7 +1117,11 @@ export function validateScene(
 
   // Solve attachments once across the whole scene so step validation, fit check, and completeness
   // checks all operate on resolved world coordinates and catch cross-step cycles/forward refs.
+  const sceneSolveStartMs = options.timing ? performance.now() : 0;
   const solvedSceneResult = solveStepsAttachments(scene.steps as SceneStep[]);
+  if (options.timing) {
+    options.timing.solverMs += performance.now() - sceneSolveStartMs;
+  }
   const solvedSteps = solvedSceneResult.steps;
 
   const minStepNum =
@@ -1098,6 +1144,7 @@ export function validateScene(
       validStepNumbers,
       primitiveTable: options.primitiveTable,
       unitLabel: options.unitLabel,
+      timing: options.timing,
       onStepVertices: (stepVerts) => {
         estimatedTotalVertices += stepVerts;
       },
@@ -1138,6 +1185,18 @@ export function validateScene(
 
   // Check: Assembly completeness (Step-1 planned part groups and enclosure closures)
   errors.push(...checkSceneCompleteness({ steps: solvedSteps }));
+
+  if (options.timing) {
+    const sceneElapsedMs = performance.now() - sceneStartMs;
+    const solverDelta = options.timing.solverMs - preSolverMs;
+    const fitDelta = options.timing.fitCheckMs - preFitCheckMs;
+    const stepCheckerDelta = options.timing.checkerMs - preCheckerMs;
+    const extraSceneCheckerMs = Math.max(
+      0,
+      sceneElapsedMs - solverDelta - fitDelta - stepCheckerDelta
+    );
+    options.timing.checkerMs += extraSceneCheckerMs;
+  }
 
   return errors;
 }

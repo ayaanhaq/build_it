@@ -26,6 +26,7 @@ import {
   type ModelClient,
   type ModelGenerateOptions,
   type ModelStreamMetadata,
+  type PipelineTimingSummary,
 } from "../src/generatePipeline.ts";
 import { PRIMITIVE_BOUNDS } from "../src/sceneValidator.ts";
 import {
@@ -95,6 +96,38 @@ function writeFailedStepLog(
       rawText: redactSecret(entry.rawText, secrets),
     })),
   };
+  const serialized = redactSecret(
+    JSON.stringify(payload, null, 2) + "\n",
+    secrets
+  );
+  writeFileSync(logPath, serialized, "utf8");
+  return logPath;
+}
+
+function writeTimingLog(
+  logDir: string,
+  request: string,
+  provider: LlmProvider,
+  complete: boolean,
+  stepCount: number,
+  timing: PipelineTimingSummary | undefined,
+  secrets?: string[]
+): string {
+  mkdirSync(logDir, { recursive: true });
+  const timestamp = new Date().toISOString();
+  const safeStamp = timestamp.replace(/[:.]/g, "-");
+  const logPath = join(logDir, `timing-${safeStamp}.json`);
+  const payload = redactValue(
+    {
+      timestamp,
+      provider,
+      request: redactSecret(request, secrets),
+      complete,
+      stepCount,
+      timing: timing ?? null,
+    },
+    secrets
+  );
   const serialized = redactSecret(
     JSON.stringify(payload, null, 2) + "\n",
     secrets
@@ -416,6 +449,12 @@ export function createGenerateServer(
             if (meta.maxTokens !== undefined) {
               metaEntry.maxTokens = meta.maxTokens;
             }
+            if (meta.inputTokens !== undefined) {
+              metaEntry.inputTokens = meta.inputTokens;
+            }
+            if (meta.outputTokens !== undefined) {
+              metaEntry.outputTokens = meta.outputTokens;
+            }
             genOptions?.onMetadata?.(meta);
           },
         });
@@ -538,6 +577,15 @@ export function createGenerateServer(
             secretsForRedaction
           );
           process.stderr.write(`Saved failed validation log: ${logPath}\n`);
+          writeTimingLog(
+            logDir,
+            trimmedRequest,
+            provider,
+            false,
+            stepCount,
+            result.timing,
+            secretsForRedaction
+          );
         } catch {
           // Never mask the SSE error response if disk logging fails
         }
@@ -568,10 +616,28 @@ export function createGenerateServer(
         return;
       }
 
+      try {
+        writeTimingLog(
+          logDir,
+          trimmedRequest,
+          provider,
+          true,
+          stepCount,
+          result.timing,
+          secretsForRedaction
+        );
+      } catch {
+        // Never mask the SSE done response if disk logging fails
+      }
+
       res.write(
         formatSseEvent(
           "done",
-          { complete: true, stepCount },
+          {
+            complete: true,
+            stepCount,
+            ...(result.timing !== undefined ? { timing: result.timing } : {}),
+          },
           secretsForRedaction
         )
       );

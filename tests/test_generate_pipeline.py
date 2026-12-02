@@ -304,6 +304,10 @@ class GeneratePipelineTests(unittest.TestCase):
         self.assertEqual(res["deskCompletenessErrorCount"], 0)
         self.assertTrue(res["valid"])
 
+    def test_timing_telemetry_measurement(self):
+        res = self.data["timingTelemetryMeasurement"]
+        self.assertTrue(res["valid"], res)
+
 
 if __name__ == "__main__":
     unittest.main()

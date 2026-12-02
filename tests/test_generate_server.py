@@ -30,8 +30,14 @@ class GenerateServerTests(unittest.TestCase):
         res = self.data["validStreamsStepAndDone"]
         self.assertEqual(res["status"], 200)
         self.assertEqual(res["eventNames"], ["step", "step", "done"])
-        self.assertEqual(res["doneData"], {"complete": True, "stepCount": 2})
+        self.assertTrue(res["doneData"]["complete"])
+        self.assertEqual(res["doneData"]["stepCount"], 2)
+        self.assertIsInstance(res["doneData"].get("timing"), dict)
         self.assertTrue(res["valid"])
+
+    def test_timing_summary_emitted_and_logged_without_secrets(self):
+        res = self.data["timingEmittedAndLoggedWithoutSecrets"]
+        self.assertTrue(res["valid"], res)
 
     def test_cors_allows_localhost_5173_and_rejects_others(self):
         res = self.data["corsAllowedAndRejected"]

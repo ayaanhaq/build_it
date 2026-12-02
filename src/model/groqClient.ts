@@ -124,10 +124,34 @@ function sleep(ms: number): Promise<void> {
   });
 }
 
+function extractGroqUsage(parsed: any): { inputTokens?: number; outputTokens?: number } | undefined {
+  const raw = parsed?.usage ?? parsed?.x_groq?.usage;
+  if (!raw || typeof raw !== "object") {
+    return undefined;
+  }
+  const inputTokens =
+    typeof raw.prompt_tokens === "number" && Number.isFinite(raw.prompt_tokens)
+      ? raw.prompt_tokens
+      : undefined;
+  const outputTokens =
+    typeof raw.completion_tokens === "number" && Number.isFinite(raw.completion_tokens)
+      ? raw.completion_tokens
+      : undefined;
+  if (inputTokens === undefined && outputTokens === undefined) {
+    return undefined;
+  }
+  return { inputTokens, outputTokens };
+}
+
 function extractGroqSseTexts(
   payload: string,
   apiKey: string = ""
-): { texts: string[]; done: boolean; finishReason?: string } {
+): {
+  texts: string[];
+  done: boolean;
+  finishReason?: string;
+  usage?: { inputTokens?: number; outputTokens?: number };
+} {
   const trimmed = payload.trim();
   if (!trimmed) {
     return { texts: [], done: false };
@@ -157,6 +181,7 @@ function extractGroqSseTexts(
     throw new GroqClientError(sanitizeErrorDetail(msg, apiKey), code, "api_error");
   }
 
+  const usage = extractGroqUsage(parsed);
   const choice = parsed?.choices?.[0];
   const finishReason =
     typeof choice?.finish_reason === "string" && choice.finish_reason.length > 0
@@ -164,15 +189,16 @@ function extractGroqSseTexts(
       : undefined;
   const deltaContent = choice?.delta?.content;
   if (typeof deltaContent === "string" && deltaContent.length > 0) {
-    return { texts: [deltaContent], done: false, finishReason };
+    return { texts: [deltaContent], done: false, finishReason, usage };
   }
 
-  return { texts: [], done: false, finishReason };
+  return { texts: [], done: false, finishReason, usage };
 }
 
 export interface GroqSseParseCallbacks {
   onDone?: () => void;
   onFinishReason?: (finishReason: string) => void;
+  onUsage?: (usage: { inputTokens?: number; outputTokens?: number }) => void;
 }
 
 /**
@@ -195,7 +221,12 @@ export async function* parseGroqSseText(
 
   const handleLine = (
     rawLine: string
-  ): { texts: string[]; done: boolean; finishReason?: string } => {
+  ): {
+    texts: string[];
+    done: boolean;
+    finishReason?: string;
+    usage?: { inputTokens?: number; outputTokens?: number };
+  } => {
     const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
     if (line === "") {
       if (dataLines.length === 0) {
@@ -229,9 +260,12 @@ export async function* parseGroqSseText(
     while (newlineIndex !== -1) {
       const line = buffer.slice(0, newlineIndex);
       buffer = buffer.slice(newlineIndex + 1);
-      const { texts, done, finishReason } = handleLine(line);
+      const { texts, done, finishReason, usage } = handleLine(line);
       if (finishReason) {
         callbacks.onFinishReason?.(finishReason);
+      }
+      if (usage) {
+        callbacks.onUsage?.(usage);
       }
       for (const text of texts) {
         yield text;
@@ -250,10 +284,13 @@ export async function* parseGroqSseText(
   }
 
   if (buffer.length > 0) {
-    const { texts, done, finishReason } = handleLine(buffer);
+    const { texts, done, finishReason, usage } = handleLine(buffer);
     buffer = "";
     if (finishReason) {
       callbacks.onFinishReason?.(finishReason);
+    }
+    if (usage) {
+      callbacks.onUsage?.(usage);
     }
     for (const text of texts) {
       yield text;
@@ -267,9 +304,12 @@ export async function* parseGroqSseText(
   if (dataLines.length > 0) {
     const payload = dataLines.join("\n");
     dataLines = [];
-    const { texts, done, finishReason } = extractGroqSseTexts(payload, apiKey);
+    const { texts, done, finishReason, usage } = extractGroqSseTexts(payload, apiKey);
     if (finishReason) {
       callbacks.onFinishReason?.(finishReason);
+    }
+    if (usage) {
+      callbacks.onUsage?.(usage);
     }
     for (const text of texts) {
       yield text;
@@ -402,6 +442,8 @@ export class GroqModelClient implements ModelClient {
       let sawDoneSentinel = false;
       let lastFinishReason: string | undefined;
       let capturedStreamError: string | undefined;
+      let inputTokens: number | undefined;
+      let outputTokens: number | undefined;
       const braceTracker = new BraceTracker();
 
       const timeoutId = setTimeout(() => {
@@ -468,6 +510,14 @@ export class GroqModelClient implements ModelClient {
           onFinishReason: (reason) => {
             lastFinishReason = reason;
           },
+          onUsage: (usage) => {
+            if (usage.inputTokens !== undefined) {
+              inputTokens = usage.inputTokens;
+            }
+            if (usage.outputTokens !== undefined) {
+              outputTokens = usage.outputTokens;
+            }
+          },
         })) {
           braceTracker.feed(text);
           yield text;
@@ -528,6 +578,8 @@ export class GroqModelClient implements ModelClient {
           finishReason: lastFinishReason,
           streamError: capturedStreamError,
           maxTokens: maxCompletionTokens,
+          ...(inputTokens !== undefined ? { inputTokens } : {}),
+          ...(outputTokens !== undefined ? { outputTokens } : {}),
         });
         if (!sawDoneSentinel && !controller.signal.aborted) {
           controller.abort();

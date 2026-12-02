@@ -5,7 +5,7 @@
  * using Node's/browser's global fetch without external SDK dependencies.
  */
 
-import type { ModelClient } from "../generatePipeline.ts";
+import type { ModelClient, ModelGenerateOptions } from "../generatePipeline.ts";
 
 export const DEFAULT_GEMINI_MODEL = "gemini-3.8-flash";
 export const DEFAULT_TIMEOUT_MS = 60_000;
@@ -74,7 +74,11 @@ function sleep(ms: number): Promise<void> {
   });
 }
 
-function extractSseTexts(payload: string, apiKey: string = ""): string[] {
+function extractSseTexts(
+  payload: string,
+  apiKey: string = "",
+  onUsage?: (usage: { inputTokens?: number; outputTokens?: number }) => void
+): string[] {
   const trimmed = payload.trim();
   if (!trimmed || trimmed === "[DONE]") {
     return [];
@@ -94,6 +98,21 @@ function extractSseTexts(payload: string, apiKey: string = ""): string[] {
         ? parsed.error.message
         : "Gemini API returned a stream error.";
     throw new GeminiClientError(sanitizeErrorDetail(msg, apiKey), code);
+  }
+
+  const usage = parsed?.usageMetadata;
+  if (usage && typeof usage === "object" && onUsage) {
+    const inputTokens =
+      typeof usage.promptTokenCount === "number" && Number.isFinite(usage.promptTokenCount)
+        ? usage.promptTokenCount
+        : undefined;
+    const outputTokens =
+      typeof usage.candidatesTokenCount === "number" && Number.isFinite(usage.candidatesTokenCount)
+        ? usage.candidatesTokenCount
+        : undefined;
+    if (inputTokens !== undefined || outputTokens !== undefined) {
+      onUsage({ inputTokens, outputTokens });
+    }
   }
 
   const parts = parsed?.candidates?.[0]?.content?.parts;
@@ -117,7 +136,8 @@ function extractSseTexts(payload: string, apiKey: string = ""): string[] {
  */
 export async function* parseSseText(
   chunks: AsyncIterable<string | Uint8Array> | Iterable<string | Uint8Array>,
-  apiKey: string = ""
+  apiKey: string = "",
+  onUsage?: (usage: { inputTokens?: number; outputTokens?: number }) => void
 ): AsyncGenerator<string, void, unknown> {
   const decoder = new TextDecoder();
   let buffer = "";
@@ -131,7 +151,7 @@ export async function* parseSseText(
       }
       const payload = dataLines.join("\n");
       dataLines = [];
-      return extractSseTexts(payload, apiKey);
+      return extractSseTexts(payload, apiKey, onUsage);
     }
     if (line.startsWith(":")) {
       return [];
@@ -177,7 +197,7 @@ export async function* parseSseText(
   if (dataLines.length > 0) {
     const payload = dataLines.join("\n");
     dataLines = [];
-    for (const text of extractSseTexts(payload, apiKey)) {
+    for (const text of extractSseTexts(payload, apiKey, onUsage)) {
       yield text;
     }
   }
@@ -247,7 +267,10 @@ export class GeminiModelClient implements ModelClient {
     return `${GEMINI_API_BASE}/${encodeURIComponent(this.model)}:streamGenerateContent?alt=sse`;
   }
 
-  async *generateStream(prompt: string): AsyncIterable<string> {
+  async *generateStream(
+    prompt: string,
+    generateOptions?: ModelGenerateOptions
+  ): AsyncIterable<string> {
     if (!this.apiKey) {
       throw new GeminiClientError("Gemini API key is required.");
     }
@@ -266,6 +289,8 @@ export class GeminiModelClient implements ModelClient {
       let timedOut = false;
       let streamStarted = false;
       let completedCleanly = false;
+      let inputTokens: number | undefined;
+      let outputTokens: number | undefined;
 
       const timeoutId = setTimeout(() => {
         timedOut = true;
@@ -317,7 +342,10 @@ export class GeminiModelClient implements ModelClient {
           }
         });
 
-        for await (const text of parseSseText(chunks, this.apiKey)) {
+        for await (const text of parseSseText(chunks, this.apiKey, (usage) => {
+          if (usage.inputTokens !== undefined) inputTokens = usage.inputTokens;
+          if (usage.outputTokens !== undefined) outputTokens = usage.outputTokens;
+        })) {
           yield text;
         }
 
@@ -345,6 +373,10 @@ export class GeminiModelClient implements ModelClient {
         );
       } finally {
         clearTimeout(timeoutId);
+        generateOptions?.onMetadata?.({
+          ...(inputTokens !== undefined ? { inputTokens } : {}),
+          ...(outputTokens !== undefined ? { outputTokens } : {}),
+        });
         if (!completedCleanly && !controller.signal.aborted) {
           controller.abort();
         }

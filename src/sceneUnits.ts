@@ -14,7 +14,7 @@ import type {
   SceneStep,
   Vector3D,
 } from "./types.ts";
-import { PRIMITIVE_BOUNDS, type DimensionBound } from "./sceneValidator.ts";
+import { PRIMITIVE_BOUNDS, type DimensionBound, type ValidationTimingStats } from "./sceneValidator.ts";
 import { getPartWorldAabb, solveStepsAttachments } from "./placement.ts";
 
 type CameraPreset = SceneStep["cameraPreset"];
@@ -211,7 +211,8 @@ export function computeLargestExtentForSteps(steps: readonly SceneStep[]): numbe
  */
 export function normalizeStepToViewerUnits(
   rawStep: SceneStep,
-  previousNormalizedSteps: readonly SceneStep[] = []
+  previousNormalizedSteps: readonly SceneStep[] = [],
+  timing?: ValidationTimingStats
 ): SceneStep {
   if (!rawStep || typeof rawStep !== "object") {
     return rawStep;
@@ -237,7 +238,11 @@ export function normalizeStepToViewerUnits(
       }
     }
   }
+  const solveStartMs = timing ? performance.now() : 0;
   const solved = solveStepsAttachments([initialStep], priorParts);
+  if (timing) {
+    timing.solverMs += performance.now() - solveStartMs;
+  }
   const normalizedStep: SceneStep = solved.steps[0] ?? initialStep;
 
   const largestDim = computeLargestExtentForSteps([
