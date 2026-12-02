@@ -1,4 +1,5 @@
 import json
+import subprocess
 import sys
 import unittest
 from pathlib import Path
@@ -601,6 +602,68 @@ class CheckerTests(unittest.TestCase):
         }
         errors = self.get_errors(design, custom_lib)
         self.assertTrue(any("Pin 'mcu.GPIO1' max source current 2 mA cannot support 'k1.IN' sink requirement of 5.0 mA on net 'CONTROL'" in e for e in errors))
+
+    def test_verified_false_fails_closed_on_gpio_and_power(self):
+        custom_lib = dict(LIB)
+        custom_lib["unverified_mcu"] = {
+            "pins": {
+                "GPIO17": {"role": "gpio", "level": 3.3, "max_source_ma": 16, "verified": False},
+                "GND": {"role": "ground", "verified": True},
+            }
+        }
+        design = {
+            "name": "unverified_gpio_test",
+            "parts": {"pi": "unverified_mcu", "led1": "led", "r1": "resistor"},
+            "values": {"r1": 330},
+            "nets": {
+                "SIGNAL": ["pi.GPIO17", "r1.a"],
+                "LED_ANODE": ["r1.b", "led1.anode"],
+                "GND": ["pi.GND", "led1.cathode"],
+            },
+        }
+        errors = self.get_errors(design, custom_lib)
+        self.assertTrue(
+            any("Fail-closed: GPIO pin 'pi.GPIO17' has verified=false" in e for e in errors),
+            errors,
+        )
+
+    def test_verified_false_uses_conservative_default_for_led_and_warns(self):
+        custom_lib = dict(LIB)
+        custom_lib["led"] = dict(LIB["led"], verified=False)
+        errors, warnings = check_with_warnings(led_design(330), custom_lib)
+        self.assertEqual(errors, [])
+        self.assertTrue(any("conservative default" in w for w in warnings), warnings)
+
+    def test_netlist_schema_validates_slice1_example(self):
+        repo_root = Path(__file__).resolve().parent.parent
+        schema_path = repo_root / "schemas" / "netlist.schema.json"
+        example_path = repo_root / "examples" / "blink_led.json"
+        with open(schema_path, "r") as f:
+            schema = json.load(f)
+        with open(example_path, "r") as f:
+            netlist = json.load(f)
+        self.assertEqual(sorted(schema["required"]), ["name", "nets", "parts"])
+        try:
+            import jsonschema
+            errs = list(jsonschema.Draft7Validator(schema).iter_errors(netlist))
+            self.assertEqual(errs, [])
+        except ImportError:
+            self.assertIsInstance(netlist["parts"], dict)
+            self.assertIsInstance(netlist["nets"], dict)
+
+    def test_checker_cli_isolated_stdin_mode(self):
+        repo_root = Path(__file__).resolve().parent.parent
+        example_path = repo_root / "examples" / "blink_led.json"
+        proc = subprocess.run(
+            [sys.executable, "-I", str(repo_root / "checker.py")],
+            input=example_path.read_text(),
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        res = json.loads(proc.stdout)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["errors"], [])
 
 
 if __name__ == "__main__":
