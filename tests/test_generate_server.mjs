@@ -13,6 +13,7 @@ const results = {
   missingKeyReturns500: {},
   portEnvOverrideRespected: {},
   failedStepsWriteSanitizedFailureLog: {},
+  timingEmittedAndLoggedWithoutSecrets: {},
   passed: true,
 };
 
@@ -26,7 +27,9 @@ function makeStepJson(num, titleOverride) {
         name: `Server Part ${num}`,
         primitive: "box",
         dimensions: { width: 400, height: 25, depth: 300 },
-        position: { x: 0, y: num * 100, z: 0 },
+        ...(num === 1
+          ? { position: { x: 0, y: 12.5, z: 0 } }
+          : { attach: { to: `srv_part_${num - 1}`, face: "top", offset: [0, 0] } }),
         rotation: { x: 0, y: 0, z: 0 },
         color: "tan",
         material: "oak",
@@ -70,8 +73,10 @@ async function runTests() {
   // 1. Valid request streams "step" events followed by "done"
   {
     const fakeKey = "FAKE_SERVER_KEY_VALID_111";
+    const tempLogDir1 = mkdtempSync(join(tmpdir(), "build-it-timing-1-"));
     const { server, url } = await startGenerateServer({
       port: 0,
+      logDir: tempLogDir1,
       env: { GEMINI_API_KEY: fakeKey },
       clientFactory: () =>
         new FakeModelClient([
@@ -104,6 +109,7 @@ async function runTests() {
         events[2].event === "done" &&
         events[2].data.complete === true &&
         events[2].data.stepCount === 2 &&
+        typeof events[2].data.timing?.totalTimeMs === "number" &&
         !bodyText.includes(fakeKey);
 
       results.validStreamsStepAndDone = {
@@ -115,6 +121,7 @@ async function runTests() {
       if (!valid) results.passed = false;
     } finally {
       await closeServer(server);
+      rmSync(tempLogDir1, { recursive: true, force: true });
     }
   }
 
@@ -225,8 +232,10 @@ async function runTests() {
       firstStreamEntered = resolve;
     });
 
+    const tempLogDir4 = mkdtempSync(join(tmpdir(), "build-it-timing-4-"));
     const { server, url } = await startGenerateServer({
       port: 0,
+      logDir: tempLogDir4,
       env: { GEMINI_API_KEY: "FAKE_CONCURRENCY_KEY" },
       clientFactory: () => ({
         async *generateStream(prompt) {
@@ -292,16 +301,19 @@ async function runTests() {
       if (!valid) results.passed = false;
     } finally {
       await closeServer(server);
+      rmSync(tempLogDir4, { recursive: true, force: true });
     }
   }
 
   // 5. Key never appears in any response even if the fake client echoes it in a step and/or throws it
   {
     const fakeKey = "SUPER_SECRET_FAKE_GEMINI_KEY_XYZ_987";
+    const tempLogDir5 = mkdtempSync(join(tmpdir(), "build-it-timing-5-"));
     const stepEchoingKey = makeStepJson(1, `Oak Shelf ${fakeKey}`) + "\n";
 
     const { server, url } = await startGenerateServer({
       port: 0,
+      logDir: tempLogDir5,
       env: { GEMINI_API_KEY: fakeKey },
       clientFactory: () => ({
         async *generateStream() {
@@ -347,6 +359,7 @@ async function runTests() {
       if (!valid) results.passed = false;
     } finally {
       await closeServer(server);
+      rmSync(tempLogDir5, { recursive: true, force: true });
     }
   }
 
@@ -495,6 +508,93 @@ async function runTests() {
     } finally {
       await closeServer(server);
       rmSync(tempLogDir, { recursive: true, force: true });
+    }
+  }
+
+  // 9. Successful SSE done event includes timing summary and writes sanitized logs/timing-<timestamp>.json
+  {
+    const fakeKey = "FAKE_TIMING_SECRET_KEY_999";
+    const tempTimingDir = mkdtempSync(join(tmpdir(), "build-it-timing-log-"));
+    const { server, url } = await startGenerateServer({
+      port: 0,
+      logDir: tempTimingDir,
+      env: { GEMINI_API_KEY: fakeKey },
+      clientFactory: () =>
+        new FakeModelClient([
+          (_prompt, opts) => {
+            opts?.onMetadata?.({
+              finishReason: "stop",
+              maxTokens: opts?.maxTokens,
+              inputTokens: 120,
+              outputTokens: 85,
+            });
+            return [makeStepJson(1) + "\n", makeStepJson(2) + "\n"];
+          },
+        ]),
+    });
+
+    try {
+      const resp = await fetch(`${url}/api/generate`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Origin: "http://localhost:5173",
+          Authorization: `Bearer ${fakeKey}`,
+          "X-Secret-Header": "HEADER_VALUE_MUST_NOT_APPEAR",
+        },
+        body: JSON.stringify({ request: `timing box ${fakeKey}` }),
+      });
+
+      const bodyText = await resp.text();
+      const events = parseSseBlockList(bodyText);
+      const doneEvt = events.find((e) => e.event === "done");
+      const files = readdirSync(tempTimingDir).filter((f) =>
+        /^timing-.*\.json$/.test(f)
+      );
+      const logContent =
+        files.length === 1
+          ? readFileSync(join(tempTimingDir, files[0]), "utf8")
+          : "";
+      const parsedLog = logContent ? JSON.parse(logContent) : null;
+      const timing = doneEvt?.data?.timing;
+
+      const valid =
+        resp.status === 200 &&
+        files.length === 1 &&
+        Boolean(timing) &&
+        typeof timing.totalTimeMs === "number" &&
+        typeof timing.totalModelTimeMs === "number" &&
+        typeof timing.totalCheckerTimeMs === "number" &&
+        typeof timing.totalFitCheckTimeMs === "number" &&
+        typeof timing.totalSolverTimeMs === "number" &&
+        timing.totalInputTokens === 120 &&
+        timing.totalOutputTokens === 85 &&
+        Array.isArray(timing.modelRequests) &&
+        timing.modelRequests.length === 1 &&
+        typeof timing.modelRequests[0].timeToFirstTokenMs === "number" &&
+        Array.isArray(timing.steps) &&
+        timing.steps.length === 2 &&
+        parsedLog?.complete === true &&
+        parsedLog?.stepCount === 2 &&
+        parsedLog?.timing?.totalOutputTokens === 85 &&
+        !logContent.includes(fakeKey) &&
+        !logContent.includes("HEADER_VALUE_MUST_NOT_APPEAR") &&
+        !logContent.includes("X-Secret-Header") &&
+        !logContent.includes("Authorization");
+
+      results.timingEmittedAndLoggedWithoutSecrets = {
+        fileCount: files.length,
+        hasDoneTiming: Boolean(timing),
+        totalInputTokens: timing?.totalInputTokens,
+        totalOutputTokens: timing?.totalOutputTokens,
+        containsKey: logContent.includes(fakeKey),
+        containsHeader: logContent.includes("HEADER_VALUE_MUST_NOT_APPEAR"),
+        valid,
+      };
+      if (!valid) results.passed = false;
+    } finally {
+      await closeServer(server);
+      rmSync(tempTimingDir, { recursive: true, force: true });
     }
   }
 

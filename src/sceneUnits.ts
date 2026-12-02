@@ -14,7 +14,8 @@ import type {
   SceneStep,
   Vector3D,
 } from "./types.ts";
-import { PRIMITIVE_BOUNDS, type DimensionBound } from "./sceneValidator.ts";
+import { PRIMITIVE_BOUNDS, type DimensionBound, type ValidationTimingStats } from "./sceneValidator.ts";
+import { getPartWorldAabb, solveStepsAttachments } from "./placement.ts";
 
 type CameraPreset = SceneStep["cameraPreset"];
 
@@ -112,109 +113,30 @@ function normalizePart(part: ScenePart, factor: number): ScenePart {
   if (!part || typeof part !== "object") {
     return part;
   }
-  return {
+  const normalized: ScenePart = {
     ...part,
     dimensions: normalizeDimensions(
       part.dimensions as Record<string, unknown>,
       factor
     ) as ScenePart["dimensions"],
-    position: normalizeVector(part.position, factor),
     rotation: cloneVector(part.rotation),
   };
-}
-
-interface LocalBoxBounds {
-  min: [number, number, number];
-  max: [number, number, number];
-}
-
-function getLocalBounds(part: ScenePart): LocalBoxBounds | null {
-  const dims = part?.dimensions as Record<string, unknown> | undefined;
-  if (!dims || typeof dims !== "object") {
-    return null;
+  if (part.position !== undefined) {
+    normalized.position = normalizeVector(part.position, factor);
   }
-  const num = (v: unknown): number | undefined =>
-    typeof v === "number" && Number.isFinite(v) ? Math.abs(v) : undefined;
-
-  switch (part.primitive) {
-    case "box":
-    case "bevel": {
-      const w = num(dims.width);
-      const h = num(dims.height);
-      const d = num(dims.depth);
-      if (w === undefined || h === undefined || d === undefined) return null;
-      return {
-        min: [-w / 2, -h / 2, -d / 2],
-        max: [w / 2, h / 2, d / 2],
-      };
-    }
-    case "cylinder": {
-      const h = num(dims.height);
-      const r = Math.max(
-        num(dims.radius) ?? 0,
-        num(dims.radiusTop) ?? 0,
-        num(dims.radiusBottom) ?? 0
-      );
-      if (h === undefined || r <= 0) return null;
-      return {
-        min: [-r, -h / 2, -r],
-        max: [r, h / 2, r],
-      };
-    }
-    case "lathe": {
-      const r = num(dims.radius);
-      const h = num(dims.height);
-      if (r === undefined || h === undefined) return null;
-      return {
-        min: [-r, -h / 2, -r],
-        max: [r, h / 2, r],
-      };
-    }
-    case "spring": {
-      const r = num(dims.radius);
-      const h = num(dims.height);
-      const wire = num(dims.wireRadius) ?? Math.min((r ?? 0) * 0.1, 1.0);
-      if (r === undefined || h === undefined) return null;
-      return {
-        min: [-(r + wire), -(h / 2 + wire), -(r + wire)],
-        max: [r + wire, h / 2 + wire, r + wire],
-      };
-    }
-    case "extrude": {
-      const h = typeof dims.height === "number" && Number.isFinite(dims.height) && dims.height > 0
-        ? dims.height
-        : undefined;
-      if (h === undefined || !Array.isArray(dims.profile) || dims.profile.length === 0) {
-        return null;
-      }
-      let minX = Infinity;
-      let maxX = -Infinity;
-      let minZ = Infinity;
-      let maxZ = -Infinity;
-      for (const pt of dims.profile) {
-        if (
-          !Array.isArray(pt) ||
-          pt.length < 2 ||
-          typeof pt[0] !== "number" ||
-          !Number.isFinite(pt[0]) ||
-          typeof pt[1] !== "number" ||
-          !Number.isFinite(pt[1])
-        ) {
-          return null;
-        }
-        if (pt[0] < minX) minX = pt[0];
-        if (pt[0] > maxX) maxX = pt[0];
-        if (pt[1] < minZ) minZ = pt[1];
-        if (pt[1] > maxZ) maxZ = pt[1];
-      }
-      return {
-        min: [minX, 0, minZ],
-        max: [maxX, h, maxZ],
-      };
-    }
-    default:
-      return null;
+  // attach.offset is already in viewer cm per the attachment specification
+  if (part.attach !== undefined) {
+    normalized.attach =
+      typeof part.attach === "object" && part.attach !== null
+        ? {
+            ...part.attach,
+            ...(Array.isArray(part.attach.offset)
+              ? { offset: [...part.attach.offset] as [number, number] }
+              : {}),
+          }
+        : part.attach;
   }
+  return normalized;
 }
 
 interface AabbBounds {
@@ -228,82 +150,12 @@ interface AabbBounds {
 }
 
 function expandAabbByPart(bounds: AabbBounds, part: ScenePart): void {
-  const local = getLocalBounds(part);
-  const pos = part?.position;
-  if (
-    !local ||
-    !pos ||
-    typeof pos.x !== "number" ||
-    !Number.isFinite(pos.x) ||
-    typeof pos.y !== "number" ||
-    !Number.isFinite(pos.y) ||
-    typeof pos.z !== "number" ||
-    !Number.isFinite(pos.z)
-  ) {
+  const aabb = getPartWorldAabb(part);
+  if (!aabb) {
     return;
   }
-
-  const lc: [number, number, number] = [
-    (local.min[0] + local.max[0]) / 2,
-    (local.min[1] + local.max[1]) / 2,
-    (local.min[2] + local.max[2]) / 2,
-  ];
-  const half: [number, number, number] = [
-    (local.max[0] - local.min[0]) / 2,
-    (local.max[1] - local.min[1]) / 2,
-    (local.max[2] - local.min[2]) / 2,
-  ];
-
-  const degToRad = Math.PI / 180;
-  const rot = part.rotation;
-  const rx =
-    rot && typeof rot.x === "number" && Number.isFinite(rot.x)
-      ? rot.x * degToRad
-      : 0;
-  const ry =
-    rot && typeof rot.y === "number" && Number.isFinite(rot.y)
-      ? rot.y * degToRad
-      : 0;
-  const rz =
-    rot && typeof rot.z === "number" && Number.isFinite(rot.z)
-      ? rot.z * degToRad
-      : 0;
-
-  // Exact Three.js Euler XYZ rotation matrix extents for an oriented box
-  const cx = Math.cos(rx),
-    sx = Math.sin(rx);
-  const cy = Math.cos(ry),
-    sy = Math.sin(ry);
-  const cz = Math.cos(rz),
-    sz = Math.sin(rz);
-
-  const m11 = cy * cz;
-  const m12 = -cy * sz;
-  const m13 = sy;
-  const m21 = cx * sz + cz * sx * sy;
-  const m22 = cx * cz - sx * sy * sz;
-  const m23 = -cy * sx;
-  const m31 = sx * sz - cx * cz * sy;
-  const m32 = cz * sx + cx * sy * sz;
-  const m33 = cx * cy;
-
-  const worldCenterX = pos.x + m11 * lc[0] + m12 * lc[1] + m13 * lc[2];
-  const worldCenterY = pos.y + m21 * lc[0] + m22 * lc[1] + m23 * lc[2];
-  const worldCenterZ = pos.z + m31 * lc[0] + m32 * lc[1] + m33 * lc[2];
-
-  const hx =
-    Math.abs(m11) * half[0] + Math.abs(m12) * half[1] + Math.abs(m13) * half[2];
-  const hy =
-    Math.abs(m21) * half[0] + Math.abs(m22) * half[1] + Math.abs(m23) * half[2];
-  const hz =
-    Math.abs(m31) * half[0] + Math.abs(m32) * half[1] + Math.abs(m33) * half[2];
-
-  const minX = worldCenterX - hx;
-  const maxX = worldCenterX + hx;
-  const minY = worldCenterY - hy;
-  const maxY = worldCenterY + hy;
-  const minZ = worldCenterZ - hz;
-  const maxZ = worldCenterZ + hz;
+  const [minX, minY, minZ] = aabb.min;
+  const [maxX, maxY, maxZ] = aabb.max;
 
   if (bounds.empty) {
     bounds.minX = minX;
@@ -359,13 +211,14 @@ export function computeLargestExtentForSteps(steps: readonly SceneStep[]): numbe
  */
 export function normalizeStepToViewerUnits(
   rawStep: SceneStep,
-  previousNormalizedSteps: readonly SceneStep[] = []
+  previousNormalizedSteps: readonly SceneStep[] = [],
+  timing?: ValidationTimingStats
 ): SceneStep {
   if (!rawStep || typeof rawStep !== "object") {
     return rawStep;
   }
 
-  const normalizedStep: SceneStep = {
+  const initialStep: SceneStep = {
     ...rawStep,
     ...(rawStep.cameraPreset !== undefined
       ? { cameraPreset: normalizeCameraPreset(rawStep.cameraPreset, MM_PER_VIEWER_UNIT) }
@@ -374,6 +227,23 @@ export function normalizeStepToViewerUnits(
       ? rawStep.parts.map((part) => normalizePart(part, MM_PER_VIEWER_UNIT))
       : rawStep.parts,
   };
+
+  const priorParts: ScenePart[] = [];
+  for (const prev of previousNormalizedSteps) {
+    if (prev && Array.isArray(prev.parts)) {
+      for (const p of prev.parts) {
+        if (p && typeof p === "object") {
+          priorParts.push(p);
+        }
+      }
+    }
+  }
+  const solveStartMs = timing ? performance.now() : 0;
+  const solved = solveStepsAttachments([initialStep], priorParts);
+  if (timing) {
+    timing.solverMs += performance.now() - solveStartMs;
+  }
+  const normalizedStep: SceneStep = solved.steps[0] ?? initialStep;
 
   const largestDim = computeLargestExtentForSteps([
     ...previousNormalizedSteps,

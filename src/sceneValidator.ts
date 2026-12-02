@@ -12,6 +12,26 @@ import type {
   ScenePrimitiveType,
   SceneStep,
 } from "./types.ts";
+import {
+  computeAabbDistance,
+  computeAttachFaceNormalGap,
+  formatPlacementError,
+  getPartWorldAabb,
+  solveStepsAttachments,
+  validateAttachmentSpec,
+  type Aabb3D,
+} from "./placement.ts";
+
+export const FIT_TOLERANCE_CM = 0.5;
+export const FIT_TOLERANCE_MM = 5.0;
+
+/**
+ * Returns the maximum permitted contact gap in the active coordinate unit
+ * (0.5 cm in viewer units, or 5.0 mm in millimeter coordinates).
+ */
+export function getFitTolerance(unitLabel: string = "mm"): number {
+  return unitLabel === "cm" ? FIT_TOLERANCE_CM : FIT_TOLERANCE_MM;
+}
 
 export interface DimensionBound {
   min: number;
@@ -543,29 +563,233 @@ export function validatePartDimensions(
 }
 
 /**
- * Validates position and rotation 3D vectors of a single part.
- * Appends diagnostic error strings into errors array.
+ * Validates rotation and placement vectors (`position` or `attach`) of a single part.
+ * Appends diagnostic error strings into errors array and returns true if an attach spec itself failed.
  */
 export function validatePartVectors(
   part: ScenePart,
   partRef: string,
   errors: string[]
-): void {
-  for (const vectorName of ["position", "rotation"] as const) {
-    const vec = (part as any)[vectorName];
-    if (!vec || typeof vec !== "object") {
-      errors.push(`${partRef}: missing required ${vectorName} vector.`);
-    } else {
-      for (const axis of ["x", "y", "z"] as const) {
-        const val = vec[axis];
-        if (!isFiniteNumber(val)) {
-          errors.push(
-            `${partRef}: non-finite number in ${vectorName}.${axis} (${val}).`
-          );
+): boolean {
+  const rot = (part as any).rotation;
+  if (!rot || typeof rot !== "object") {
+    errors.push(`${partRef}: missing required rotation vector.`);
+  } else {
+    for (const axis of ["x", "y", "z"] as const) {
+      const val = rot[axis];
+      if (!isFiniteNumber(val)) {
+        errors.push(`${partRef}: non-finite number in rotation.${axis} (${val}).`);
+      }
+    }
+  }
+
+  let attachInvalid = false;
+  const hasAttach = (part as any).attach !== undefined;
+  const pos = (part as any).position;
+
+  if (hasAttach) {
+    const parsed = validateAttachmentSpec((part as any).attach);
+    if (!parsed.valid) {
+      attachInvalid = true;
+      const partId = typeof part.id === "string" && part.id ? part.id : partRef;
+      errors.push(
+        formatPlacementError(partId, parsed.reason, parsed.targetId, parsed.face)
+      );
+    }
+    if (pos !== undefined) {
+      if (!pos || typeof pos !== "object") {
+        errors.push(`${partRef}: missing required position vector.`);
+      } else {
+        for (const axis of ["x", "y", "z"] as const) {
+          const val = pos[axis];
+          if (!isFiniteNumber(val)) {
+            errors.push(`${partRef}: non-finite number in position.${axis} (${val}).`);
+          }
+        }
+      }
+    }
+  } else if (!pos || typeof pos !== "object") {
+    errors.push(`${partRef}: missing required position vector.`);
+  } else {
+    for (const axis of ["x", "y", "z"] as const) {
+      const val = pos[axis];
+      if (!isFiniteNumber(val)) {
+        errors.push(`${partRef}: non-finite number in position.${axis} (${val}).`);
+      }
+    }
+  }
+
+  return attachInvalid;
+}
+
+/**
+ * Checks physical contact / fit constraints for all resolved parts in a single step
+ * against earlier resolved parts and sibling parts within the step.
+ */
+export function checkStepFit(
+  step: SceneStep,
+  priorParts: readonly ScenePart[],
+  options: {
+    isBaseStep: boolean;
+    unitLabel?: string;
+    skipPartIds?: ReadonlySet<string>;
+  }
+): string[] {
+  const errors: string[] = [];
+  if (!step || !Array.isArray(step.parts)) {
+    return errors;
+  }
+
+  const unitLabel = options.unitLabel ?? "mm";
+  const tolerance = getFitTolerance(unitLabel);
+  const stepParts = step.parts.filter((p) => p && typeof p === "object");
+
+  const resolvedMap = new Map<string, Aabb3D>();
+  const earlierAndStepBoxes: Array<{ id: string; aabb: Aabb3D }> = [];
+
+  for (const p of priorParts) {
+    if (!p || typeof p !== "object") continue;
+    const aabb = getPartWorldAabb(p);
+    if (aabb && typeof p.id === "string" && p.id) {
+      resolvedMap.set(p.id, aabb);
+      earlierAndStepBoxes.push({ id: p.id, aabb });
+    }
+  }
+
+  const stepPartBoxes = stepParts.map((p) => ({
+    part: p,
+    aabb: getPartWorldAabb(p),
+  }));
+  for (const entry of stepPartBoxes) {
+    if (entry.aabb && typeof entry.part.id === "string" && entry.part.id) {
+      if (!resolvedMap.has(entry.part.id)) {
+        resolvedMap.set(entry.part.id, entry.aabb);
+      }
+      earlierAndStepBoxes.push({ id: entry.part.id, aabb: entry.aabb });
+    }
+  }
+
+  for (const { part, aabb } of stepPartBoxes) {
+    const partId = typeof part.id === "string" && part.id ? part.id : "unnamed";
+    if (options.skipPartIds?.has(partId) || !aabb) {
+      continue;
+    }
+
+    if (part.attach !== undefined) {
+      const parsed = validateAttachmentSpec(part.attach);
+      if (!parsed.valid) {
+        continue;
+      }
+      const targetAabb = resolvedMap.get(parsed.to);
+      if (!targetAabb) {
+        continue;
+      }
+      const normalGap = computeAttachFaceNormalGap(aabb, targetAabb, parsed.face);
+      if (normalGap > tolerance + 1e-6) {
+        errors.push(
+          formatPlacementError(
+            partId,
+            `attached face separation is ${Number(normalGap.toFixed(3))} ${unitLabel} (exceeds ${tolerance} ${unitLabel} tolerance)`,
+            parsed.to,
+            parsed.face
+          )
+        );
+        continue;
+      }
+      const totalGap = computeAabbDistance(aabb, targetAabb);
+      if (totalGap > tolerance + 1e-6) {
+        errors.push(
+          formatPlacementError(
+            partId,
+            `attached part does not touch target face footprint (gap ${Number(totalGap.toFixed(3))} ${unitLabel} exceeds ${tolerance} ${unitLabel} tolerance)`,
+            parsed.to,
+            parsed.face
+          )
+        );
+      }
+      continue;
+    }
+
+    // Absolute-position part outside the first step's base set must touch at least one part
+    if (!options.isBaseStep) {
+      let minDist = Infinity;
+      let nearestId: string | undefined;
+      for (const other of earlierAndStepBoxes) {
+        if (other.id === partId) continue;
+        const d = computeAabbDistance(aabb, other.aabb);
+        if (d < minDist) {
+          minDist = d;
+          nearestId = other.id;
+        }
+      }
+      if (!nearestId || minDist > tolerance + 1e-6) {
+        const distLabel = Number.isFinite(minDist)
+          ? `${Number(minDist.toFixed(3))} ${unitLabel} from nearest part`
+          : "no other parts in assembly";
+        errors.push(
+          formatPlacementError(
+            partId,
+            `absolute-position part outside first step base set touches no other part (${distLabel}, exceeds ${tolerance} ${unitLabel} tolerance); use 'attach' instead`,
+            nearestId,
+            "(none)"
+          )
+        );
+      }
+    }
+  }
+
+  return errors;
+}
+
+/**
+ * Solves attachments (if any) across a full Scene and runs fit checks on every step.
+ */
+export function checkSceneFit(
+  scene: Scene,
+  options: { unitLabel?: string } = {}
+): string[] {
+  if (!scene || typeof scene !== "object" || !Array.isArray(scene.steps) || scene.steps.length === 0) {
+    return [];
+  }
+  const unitLabel = options.unitLabel ?? "mm";
+  const solved = solveStepsAttachments(scene.steps);
+  const errors = solved.errors.map((e) => e.message);
+  const failedAttachIds = new Set(solved.errors.map((e) => e.partId));
+
+  const finiteNums = solved.steps
+    .map((s) => s?.stepNumber)
+    .filter((n): n is number => isFiniteNumber(n));
+  const minStepNum = finiteNums.length > 0 ? Math.min(...finiteNums) : 1;
+
+  const priorParts: ScenePart[] = [];
+  for (const step of solved.steps) {
+    if (!step || typeof step !== "object") continue;
+    const isBaseStep = isFiniteNumber(step.stepNumber)
+      ? step.stepNumber === minStepNum
+      : priorParts.length === 0;
+    errors.push(
+      ...checkStepFit(step, priorParts, {
+        isBaseStep,
+        unitLabel,
+        skipPartIds: failedAttachIds,
+      })
+    );
+    if (Array.isArray(step.parts)) {
+      for (const p of step.parts) {
+        if (p && typeof p === "object") {
+          priorParts.push(p);
         }
       }
     }
   }
+
+  return errors;
+}
+
+export interface ValidationTimingStats {
+  checkerMs: number;
+  fitCheckMs: number;
+  solverMs: number;
 }
 
 /**
@@ -573,10 +797,26 @@ export function validatePartVectors(
  */
 export interface StepValidationContext {
   /**
+   * Optional mutable timing accumulator for checker, fit check, and solver durations.
+   */
+  timing?: ValidationTimingStats;
+  /**
    * Set of part IDs already defined in earlier steps of the build.
    * Duplicate IDs will be flagged against this set, and valid parts from this step will be added.
    */
   seenPartIds?: Set<string>;
+  /**
+   * Resolved parts from earlier steps, used to solve `attach` targets and run fit checks.
+   */
+  priorParts?: readonly ScenePart[];
+  /**
+   * Explicit override indicating whether this step is step 1's base set.
+   */
+  isBaseStep?: boolean;
+  /**
+   * Internal flag used by validateScene when full-scene attachment solving already ran.
+   */
+  skipAttachmentSolve?: boolean;
   /**
    * Valid step numbers known to exist across the full build or scene.
    * If omitted, part.step is checked against step.stepNumber.
@@ -613,9 +853,15 @@ export function validateStep(
   data: unknown,
   context: StepValidationContext = {}
 ): string[] {
+  const stepStartMs = context.timing ? performance.now() : 0;
+  let stepSolverMs = 0;
+  let stepFitCheckMs = 0;
   const errors: string[] = [];
 
   if (!data || typeof data !== "object") {
+    if (context.timing) {
+      context.timing.checkerMs += performance.now() - stepStartMs;
+    }
     return ["Step must be a valid JSON object."];
   }
 
@@ -649,6 +895,7 @@ export function validateStep(
   const stepPartIds = new Set<string>();
 
   let stepVertices = 0;
+  const attachSpecErrorIds = new Set<string>();
 
   for (const part of step.parts) {
     if (!part || typeof part !== "object") {
@@ -712,8 +959,46 @@ export function validateStep(
       context.unitLabel ?? "mm"
     );
 
-    // Validate position and rotation vectors
-    validatePartVectors(part as ScenePart, partRef, errors);
+    // Validate rotation and position/attach vectors
+    if (validatePartVectors(part as ScenePart, partRef, errors) && typeof part.id === "string" && part.id) {
+      attachSpecErrorIds.add(part.id);
+    }
+  }
+
+  // Solve attachments and run fit checks against prior parts
+  const priorParts = context.priorParts ?? [];
+  const solveStartMs = context.timing ? performance.now() : 0;
+  const solved = context.skipAttachmentSolve
+    ? { steps: [step as SceneStep], errors: [] }
+    : solveStepsAttachments([step as SceneStep], priorParts);
+  if (context.timing && !context.skipAttachmentSolve) {
+    stepSolverMs = performance.now() - solveStartMs;
+    context.timing.solverMs += stepSolverMs;
+  }
+  for (const pe of solved.errors) {
+    if (!attachSpecErrorIds.has(pe.partId)) {
+      errors.push(pe.message);
+      attachSpecErrorIds.add(pe.partId);
+    }
+  }
+  const solvedStep = solved.steps[0] ?? (step as SceneStep);
+  const isBaseStep =
+    context.isBaseStep !== undefined
+      ? context.isBaseStep
+      : context.priorParts !== undefined
+        ? priorParts.length === 0 && currentStepNumber === 1
+        : currentStepNumber === undefined || currentStepNumber === 1;
+  const fitStartMs = context.timing ? performance.now() : 0;
+  errors.push(
+    ...checkStepFit(solvedStep, priorParts, {
+      isBaseStep,
+      unitLabel: context.unitLabel ?? "mm",
+      skipPartIds: attachSpecErrorIds,
+    })
+  );
+  if (context.timing) {
+    stepFitCheckMs = performance.now() - fitStartMs;
+    context.timing.fitCheckMs += stepFitCheckMs;
   }
 
   // Check: Step-level vertex estimate cap
@@ -735,12 +1020,18 @@ export function validateStep(
     context.onStepVertices(stepVertices);
   }
 
+  if (context.timing) {
+    const stepTotalMs = performance.now() - stepStartMs;
+    context.timing.checkerMs += Math.max(0, stepTotalMs - stepSolverMs - stepFitCheckMs);
+  }
+
   return errors;
 }
 
 export interface ValidateSceneOptions {
   primitiveTable?: Record<string, Record<string, DimensionBound>>;
   unitLabel?: string;
+  timing?: ValidationTimingStats;
 }
 
 /**
@@ -755,9 +1046,16 @@ export function validateScene(
   data: unknown,
   options: ValidateSceneOptions = {}
 ): string[] {
+  const sceneStartMs = options.timing ? performance.now() : 0;
+  const preSolverMs = options.timing?.solverMs ?? 0;
+  const preFitCheckMs = options.timing?.fitCheckMs ?? 0;
+  const preCheckerMs = options.timing?.checkerMs ?? 0;
   const errors: string[] = [];
 
   if (!data || typeof data !== "object") {
+    if (options.timing) {
+      options.timing.checkerMs += performance.now() - sceneStartMs;
+    }
     return ["Scene must be a valid JSON object."];
   }
 
@@ -773,6 +1071,9 @@ export function validateScene(
   // 2. Steps presence check
   if (!Array.isArray(scene.steps) || scene.steps.length === 0) {
     errors.push("Scene must contain at least one step in 'steps'.");
+    if (options.timing) {
+      options.timing.checkerMs += performance.now() - sceneStartMs;
+    }
     return errors;
   }
 
@@ -814,16 +1115,36 @@ export function validateScene(
     );
   }
 
+  // Solve attachments once across the whole scene so step validation, fit check, and completeness
+  // checks all operate on resolved world coordinates and catch cross-step cycles/forward refs.
+  const sceneSolveStartMs = options.timing ? performance.now() : 0;
+  const solvedSceneResult = solveStepsAttachments(scene.steps as SceneStep[]);
+  if (options.timing) {
+    options.timing.solverMs += performance.now() - sceneSolveStartMs;
+  }
+  const solvedSteps = solvedSceneResult.steps;
+
+  const minStepNum =
+    validStepNumbers.size > 0 ? Math.min(...Array.from(validStepNumbers)) : 1;
+
   // Validate each step using validateStep
   let estimatedTotalVertices = 0;
   const seenPartIds = new Set<string>();
+  const priorParts: ScenePart[] = [];
 
-  for (const step of scene.steps) {
+  for (const step of solvedSteps) {
+    const isBaseStep = isFiniteNumber(step?.stepNumber)
+      ? step.stepNumber === minStepNum
+      : priorParts.length === 0;
     const stepErrors = validateStep(step, {
       seenPartIds,
+      priorParts,
+      isBaseStep,
+      skipAttachmentSolve: true,
       validStepNumbers,
       primitiveTable: options.primitiveTable,
       unitLabel: options.unitLabel,
+      timing: options.timing,
       onStepVertices: (stepVerts) => {
         estimatedTotalVertices += stepVerts;
       },
@@ -836,6 +1157,23 @@ export function validateScene(
         errors.push(err);
       }
     }
+
+    if (step && Array.isArray(step.parts)) {
+      for (const p of step.parts) {
+        if (p && typeof p === "object") {
+          priorParts.push(p);
+        }
+      }
+    }
+  }
+
+  for (const pe of solvedSceneResult.errors) {
+    const hasSpecErrorAlready = errors.some((e) =>
+      e.startsWith(`Part '${pe.partId}' attachment failed (`)
+    );
+    if (!hasSpecErrorAlready) {
+      errors.push(pe.message);
+    }
   }
 
   // Check: Estimated vertex total over cap across scene
@@ -846,7 +1184,19 @@ export function validateScene(
   }
 
   // Check: Assembly completeness (Step-1 planned part groups and enclosure closures)
-  errors.push(...checkSceneCompleteness({ steps: scene.steps as SceneStep[] }));
+  errors.push(...checkSceneCompleteness({ steps: solvedSteps }));
+
+  if (options.timing) {
+    const sceneElapsedMs = performance.now() - sceneStartMs;
+    const solverDelta = options.timing.solverMs - preSolverMs;
+    const fitDelta = options.timing.fitCheckMs - preFitCheckMs;
+    const stepCheckerDelta = options.timing.checkerMs - preCheckerMs;
+    const extraSceneCheckerMs = Math.max(
+      0,
+      sceneElapsedMs - solverDelta - fitDelta - stepCheckerDelta
+    );
+    options.timing.checkerMs += extraSceneCheckerMs;
+  }
 
   return errors;
 }

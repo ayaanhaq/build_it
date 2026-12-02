@@ -53,6 +53,7 @@ const testResults = {
   completenessCheckSuite: {},
   extrudeNormalizationAndBounds: {},
   emptyAssemblyStepTriggerAndPhiClamp: {},
+  timingTelemetryMeasurement: {},
   passed: true,
 };
 
@@ -99,10 +100,17 @@ async function runTests() {
     /do NOT put all parts in step 1/i.test(prompt) &&
     prompt.includes('parts: []') &&
     prompt.includes('Example progressive assembly');
+  const dimSectionOnly = prompt.slice(
+    prompt.indexOf('=== DIMENSION BOUNDS'),
+    prompt.indexOf('=== ALLOWED PALETTE')
+  );
   const staysMillimeters =
     prompt.includes('MILLIMETERS') &&
-    !/centimeters?/i.test(prompt) &&
-    !/\bcm\b/i.test(prompt);
+    !/centimeters?/i.test(dimSectionOnly) &&
+    !/\bcm\b/i.test(dimSectionOnly) &&
+    prompt.includes('"attach"') &&
+    prompt.includes('base_box') &&
+    prompt.includes('leg_1');
   const containsPalettes = ['tan', 'ink', 'sun', 'brown'].every((c) => prompt.includes(c));
 
   testResults.buildPrompt = {
@@ -401,7 +409,7 @@ async function runTests() {
         name: 'Shelf Board',
         primitive: 'box',
         dimensions: { width: 800, height: 25, depth: 300 },
-        position: { x: 0, y: 400, z: 0 },
+        attach: { to: 'part_1_box', face: 'top', offset: [0, 0] },
         rotation: { x: 0, y: 0, z: 0 },
         color: 'tan',
         material: 'oak',
@@ -941,7 +949,7 @@ async function runTests() {
           name: 'Wood Screw',
           primitive: 'cylinder',
           dimensions: { radius: 2, height: 30, radialSegments: 16 },
-          position: { x: 0, y: 50, z: 0 },
+          attach: { to: 'side_180', face: 'right', offset: [0, 0] },
           rotation: { x: 0, y: 0, z: 0 },
           color: 'grey',
           material: 'steel',
@@ -1697,6 +1705,100 @@ async function runTests() {
       deskCompletenessErrs.length === 0,
   };
   if (!testResults.emptyAssemblyStepTriggerAndPhiClamp.valid) {
+    testResults.passed = false;
+  }
+
+  // 34. Timing telemetry tracks TTFT, model request totals, retry duration/reasons, checker/fit/solver times, and token counts
+  const sleepChunk = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const timedClient = {
+    recordedCalls: 0,
+    async *generateStream(_prompt, opts) {
+      const callIdx = this.recordedCalls++;
+      if (callIdx === 0) {
+        opts?.onMetadata?.({
+          finishReason: 'stop',
+          maxTokens: opts?.maxTokens,
+          inputTokens: 300,
+          outputTokens: 110,
+        });
+        await sleepChunk(15);
+        yield makeStepJson(1) + '\n';
+        yield JSON.stringify({
+          stepNumber: 2,
+          title: 'Bad Step 2',
+          parts: [
+            {
+              id: 'bad_step2_part',
+              primitive: 'box',
+              dimensions: { width: 9000, height: 20, depth: 20 },
+              attach: { to: 'part_1_box', face: 'top' },
+              rotation: { x: 0, y: 0, z: 0 },
+              color: 'tan',
+              material: 'oak',
+              step: 2,
+              qty: 1,
+            },
+          ],
+        }) + '\n';
+      } else {
+        opts?.onMetadata?.({
+          finishReason: 'stop',
+          maxTokens: opts?.maxTokens,
+          inputTokens: 180,
+          outputTokens: 60,
+        });
+        await sleepChunk(15);
+        yield JSON.stringify({
+          stepNumber: 2,
+          title: 'Good Step 2',
+          parts: [
+            {
+              id: 'good_step2_part',
+              primitive: 'box',
+              dimensions: { width: 40, height: 20, depth: 40 },
+              attach: { to: 'part_1_box', face: 'top' },
+              rotation: { x: 0, y: 0, z: 0 },
+              color: 'tan',
+              material: 'oak',
+              step: 2,
+              qty: 1,
+            },
+          ],
+        }) + '\n';
+      }
+    },
+  };
+  const resTimed = await generateScene('build two stacked boxes', timedClient);
+  const t = resTimed.timing;
+  const timedStep2 = t?.steps?.find((s) => s.stepNumber === 2);
+  testResults.timingTelemetryMeasurement = {
+    success: resTimed.success,
+    hasTiming: Boolean(t),
+    requestCount: t?.modelRequests?.length,
+    retryCount: t?.retries?.length,
+    totalInputTokens: t?.totalInputTokens,
+    totalOutputTokens: t?.totalOutputTokens,
+    step2Retries: timedStep2?.retries,
+    step2OutputTokens: timedStep2?.outputTokens,
+    valid:
+      resTimed.success === true &&
+      Boolean(t) &&
+      t.totalTimeMs >= t.totalModelTimeMs &&
+      t.modelRequests.length === 2 &&
+      t.modelRequests[0].timeToFirstTokenMs >= 10 &&
+      t.modelRequests[1].timeToFirstTokenMs >= 10 &&
+      t.retries.length === 1 &&
+      t.retries[0].stepNumber === 2 &&
+      t.retries[0].reasons.some((r) => r.includes('outside bounds')) &&
+      t.totalCheckerTimeMs >= 0 &&
+      t.totalFitCheckTimeMs >= 0 &&
+      t.totalSolverTimeMs >= 0 &&
+      t.totalInputTokens === 480 &&
+      t.totalOutputTokens === 170 &&
+      timedStep2?.retries === 1 &&
+      timedStep2?.retryReasons?.some((r) => r.includes('outside bounds')),
+  };
+  if (!testResults.timingTelemetryMeasurement.valid) {
     testResults.passed = false;
   }
 

@@ -49,6 +49,34 @@
       "enum": ["box", "cylinder", "lathe", "bevel", "spring", "extrude"],
       "description": "Supported procedural 3D geometric primitive."
     },
+    "AttachFace": {
+      "type": "string",
+      "enum": ["top", "bottom", "left", "right", "front", "back"],
+      "description": "Face of the target part that the attached part sits flush against."
+    },
+    "PartAttachment": {
+      "type": "object",
+      "description": "Deterministic face-to-face placement relationship against an earlier part.",
+      "required": ["to", "face"],
+      "properties": {
+        "to": {
+          "type": "string",
+          "minLength": 1,
+          "description": "ID of an earlier part to attach onto."
+        },
+        "face": {
+          "$ref": "#/definitions/AttachFace"
+        },
+        "offset": {
+          "type": "array",
+          "description": "Optional [u, v] offset in cm in the target face's plane from the face center ([x, z] for top/bottom, [x, y] for front/back, [z, y] for left/right). Defaults to [0, 0].",
+          "minItems": 2,
+          "maxItems": 2,
+          "items": { "type": "number" }
+        }
+      },
+      "additionalProperties": false
+    },
     "RealToneColor": {
       "type": "string",
       "enum": [
@@ -155,12 +183,15 @@
         "id",
         "primitive",
         "dimensions",
-        "position",
         "rotation",
         "color",
         "material",
         "step",
         "qty"
+      ],
+      "anyOf": [
+        { "required": ["position"] },
+        { "required": ["attach"] }
       ],
       "properties": {
         "id": {
@@ -181,6 +212,9 @@
         },
         "position": {
           "$ref": "#/definitions/Vector3D"
+        },
+        "attach": {
+          "$ref": "#/definitions/PartAttachment"
         },
         "rotation": {
           "$ref": "#/definitions/Vector3D"
