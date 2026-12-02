@@ -655,10 +655,11 @@ async function runTests() {
         fakeClient.recordedPrompts.length === 1 &&
         directDerived.length === 4 &&
         stepEvents.length === 4 &&
-        stepEvents[0].data.parts.some((p) => p.primitive === "cylinder" && p.id.includes("led")) &&
+        stepEvents[0].data.parts.some((p) => p.primitive === "box" && p.id.includes("pi")) &&
         stepEvents[1].data.description.includes("pi.GPIO17") &&
         stepEvents[1].data.description.includes("330") &&
-        stepEvents[1].data.description.includes("orange") &&
+        stepEvents[1].data.description.includes("r1.a") &&
+        stepEvents[2].data.parts.some((p) => p.primitive === "cylinder" && p.id.includes("led")) &&
         stepEvents[2].data.description.includes("led1.anode") &&
         stepEvents[2].data.description.includes("led1.cathode") &&
         stepEvents[3].data.description.includes("continuity") &&

@@ -35,6 +35,7 @@ import {
   deriveStepsFromNetlist,
   isElectronicsNetlistRequest,
   type Netlist,
+  type PartsLibrary,
 } from "../src/netlistSteps.ts";
 import { PRIMITIVE_BOUNDS } from "../src/sceneValidator.ts";
 import {
@@ -744,12 +745,23 @@ export function createGenerateServer(
           pythonBin: deps.pythonBin,
           env,
         });
+        const checkerPassed =
+          checkerResult.ok && checkerResult.errors.length === 0;
+        const checkerInvocationLog = redactSecret(
+          JSON.stringify({
+            passed: checkerPassed,
+            netlist: redactValue(parsedNetlist, secretsForRedaction),
+            result: redactValue(checkerResult, secretsForRedaction),
+          }),
+          secretsForRedaction
+        );
+        process.stderr.write(`Checker invocation: ${checkerInvocationLog}\n`);
 
         if (clientDisconnected || res.writableEnded) {
           return;
         }
 
-        if (!checkerResult.ok || checkerResult.errors.length > 0) {
+        if (!checkerPassed) {
           const errMsg = redactSecret(
             checkerResult.errors.join("; ") || "Netlist failed electrical safety check.",
             secretsForRedaction
@@ -777,7 +789,38 @@ export function createGenerateServer(
           return;
         }
 
-        const derivedSteps = deriveStepsFromNetlist(parsedNetlist as Netlist);
+        let derivedSteps: SceneStep[];
+        try {
+          derivedSteps = deriveStepsFromNetlist(
+            parsedNetlist as Netlist,
+            partsLibrary as PartsLibrary
+          );
+        } catch (deriveErr: unknown) {
+          const rawDeriveErr =
+            deriveErr instanceof Error ? deriveErr.message : String(deriveErr);
+          const errMsg = redactSecret(rawDeriveErr, secretsForRedaction);
+          try {
+            const logPath = writeFailedNetlistLog(
+              logDir,
+              trimmedRequest,
+              parsedNetlist,
+              [rawDeriveErr],
+              checkerResult.warnings,
+              rawModelOutput,
+              secretsForRedaction
+            );
+            process.stderr.write(`Saved failed netlist log: ${logPath}\n`);
+          } catch {}
+          res.write(
+            formatSseEvent(
+              "error",
+              { message: errMsg, complete: false, stepCount: 0 },
+              secretsForRedaction
+            )
+          );
+          res.end();
+          return;
+        }
         for (const step of derivedSteps) {
           stepCount++;
           if (!clientDisconnected && !res.writableEnded) {
